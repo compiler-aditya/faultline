@@ -1,4 +1,6 @@
 import { NextRequest } from "next/server";
+import { computeMaxSafeRps, simulateTopology } from "@/engine/physics";
+import type { EdgeProtocol, TopologyEdge, TopologyGraph, TopologyNode } from "@/engine/types";
 import { validateOpenUIProgram } from "@/lib/openui/guard";
 
 export const runtime = "nodejs";
@@ -10,6 +12,12 @@ interface RepoCacheEntry {
 
 const repoCache = new Map<string, RepoCacheEntry>();
 const CACHE_TTL_MS = 15 * 60 * 1000;
+
+export interface ImportEvidenceItem {
+  nodeLabel: string;
+  sourceFile: string;
+  reason: string;
+}
 
 function parseGitHubSlug(input: string): { owner: string; repo: string } | null {
   const cleaned = input.trim().replace(/\.git$/, "");
@@ -24,9 +32,53 @@ function parseGitHubSlug(input: string): { owner: string; repo: string } | null 
   return null;
 }
 
-async function fetchRawFile(owner: string, repo: string, filePath: string): Promise<string | null> {
+function githubHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {
+    "User-Agent": "faultline-openui",
+    Accept: "application/vnd.github+json",
+  };
+  if (process.env.GITHUB_TOKEN) {
+    headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+  }
+  return headers;
+}
+
+const INTERESTING_MANIFEST_RE =
+  /^(?:[^/]+\/)?(?:package\.json|docker-compose(?:\.[^/]+)?\.ya?ml|compose\.ya?ml|wrangler\.(?:jsonc?|toml)|requirements\.txt|pyproject\.toml|go\.mod|Cargo\.toml|vercel\.json|fly\.toml)$|^prisma\/schema\.prisma$|^supabase\/config\.toml$|^drizzle\.config\.(?:ts|js|mjs)$/i;
+
+async function fetchRepoTreeManifests(owner: string, repo: string): Promise<string[]> {
+  try {
+    const url = `https://api.github.com/repos/${owner}/${repo}/git/trees/HEAD?recursive=1`;
+    const res = await fetch(url, {
+      headers: githubHeaders(),
+      signal: AbortSignal.timeout(3500),
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      tree?: Array<{ path?: string; type?: string }>;
+    };
+    const paths = (data.tree ?? [])
+      .filter((t) => t.type === "blob" && t.path)
+      .map((t) => t.path!)
+      .filter(
+        (p) =>
+          INTERESTING_MANIFEST_RE.test(p) &&
+          !p.includes("node_modules/") &&
+          !p.includes("/test")
+      );
+    return paths.slice(0, 8);
+  } catch {
+    return [];
+  }
+}
+
+async function fetchRawFile(
+  owner: string,
+  repo: string,
+  filePath: string
+): Promise<string | null> {
   const branches = ["main", "master"];
-  const headers: Record<string, string> = { "User-Agent": "faultline-openui" };
+  const headers = { "User-Agent": "faultline-openui" } as Record<string, string>;
   if (process.env.GITHUB_TOKEN) {
     headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
   }
@@ -34,12 +86,33 @@ async function fetchRawFile(owner: string, repo: string, filePath: string): Prom
   for (const branch of branches) {
     try {
       const url = `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${filePath}`;
-      const res = await fetch(url, { headers, signal: AbortSignal.timeout(4500) });
+      const res = await fetch(url, { headers, signal: AbortSignal.timeout(4000) });
       if (res.ok) {
         return await res.text();
       }
     } catch {
       // Try next branch
+    }
+  }
+  return null;
+}
+
+function capitalizeName(raw: string): string {
+  const clean = raw.replace(/[^a-zA-Z0-9_-]/g, "").replace(/[-_]+/g, " ").trim();
+  if (!clean) return "Service";
+  return clean.replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+function findMatchingBlob(
+  blobs: Array<{ file: string; text: string }>,
+  patterns: RegExp[]
+): { file: string; match: string } | null {
+  for (const blob of blobs) {
+    for (const pat of patterns) {
+      const m = blob.text.match(pat);
+      if (m) {
+        return { file: blob.file, match: m[0] };
+      }
     }
   }
   return null;
@@ -65,60 +138,238 @@ interface DetectedNode {
   replicas: number;
   capacityRps: number;
   baseLatencyMs: number;
-  hitRate?: number;
+  hitRate: number;
   costPerUnit: number;
 }
 
+interface DetectedEdge {
+  from: string;
+  to: string;
+  proto: EdgeProtocol;
+  pct: number;
+  cb: boolean;
+}
+
 function buildProgramFromManifests(
-  repoName: string,
+  repoSlug: string,
   blobs: Array<{ file: string; text: string }>
-): { program: string; detectedSummary: string[]; filesScanned: string[] } {
-  const combined = blobs.map((b) => b.text.toLowerCase()).join("\n");
+): {
+  program: string;
+  detectedSummary: string[];
+  filesScanned: string[];
+  evidence: ImportEvidenceItem[];
+  baselineRps: number;
+  maxSafeRps: number;
+} {
+  const shortRepo = repoSlug.includes("/")
+    ? repoSlug.split("/").pop() || repoSlug
+    : repoSlug;
+  const appDisplayBase = capitalizeName(shortRepo).slice(0, 14);
   const filesScanned = blobs.map((b) => b.file);
   const detectedSummary: string[] = [];
+  const evidence: ImportEvidenceItem[] = [];
+
+  const wranglerBlob = blobs.find((b) => /wrangler\.(?:jsonc?|toml)$/i.test(b.file));
+  const vercelHit = findMatchingBlob(blobs, [/"vercel"|vercel\.json/i]);
+  const isCloudflare = Boolean(wranglerBlob);
+
+  // 1. Ingress / CDN
+  const hasCfAssets = Boolean(wranglerBlob && /"assets"|site\s*=|\[assets\]/i.test(wranglerBlob.text));
+  const hasRateLimits = Boolean(wranglerBlob && /ratelimits/i.test(wranglerBlob.text));
+  const ingressLabel = isCloudflare
+    ? "Cloudflare Edge"
+    : vercelHit
+    ? "Vercel Edge"
+    : "Edge Ingress";
 
   const nodes: DetectedNode[] = [
     {
       id: "gw",
-      label: "Edge Ingress",
-      kind: combined.includes("cloudflare") || combined.includes("vercel") ? "cdn" : "gateway",
+      label: ingressLabel,
+      kind: isCloudflare || vercelHit ? "cdn" : "gateway",
       category: "service",
       replicas: 2,
-      capacityRps: 45000,
-      baseLatencyMs: 9,
-      costPerUnit: 160,
+      capacityRps: isCloudflare || vercelHit ? 180000 : 45000,
+      baseLatencyMs: isCloudflare ? 6 : 9,
+      hitRate: hasCfAssets || vercelHit ? 0.55 : 0,
+      costPerUnit: isCloudflare ? 80 : 160,
     },
     {
       id: "app",
-      label: `${repoName.slice(0, 18)} App`,
+      label: isCloudflare ? `${appDisplayBase} Worker` : `${appDisplayBase} App`,
       kind: "api",
       category: "service",
-      replicas: 2,
-      capacityRps: 5500,
-      baseLatencyMs: 22,
-      costPerUnit: 180,
+      replicas: isCloudflare ? 3 : 2,
+      capacityRps: isCloudflare ? 11000 : 6500,
+      baseLatencyMs: isCloudflare ? 12 : 22,
+      hitRate: 0,
+      costPerUnit: isCloudflare ? 95 : 180,
     },
   ];
 
-  if (combined.includes("next") || combined.includes("react")) {
-    detectedSummary.push("Next.js / React App");
-  } else if (combined.includes("fastapi") || combined.includes("flask") || combined.includes("django")) {
-    detectedSummary.push("Python Web Backend");
-  } else if (combined.includes("express") || combined.includes("hono") || combined.includes("fastify")) {
-    detectedSummary.push("Node API Server");
+  if (wranglerBlob) {
+    evidence.push({
+      nodeLabel: ingressLabel,
+      sourceFile: wranglerBlob.file,
+      reason: hasCfAssets
+        ? hasRateLimits
+          ? "Static assets CDN + Worker ratelimits binding"
+          : "Cloudflare Workers assets routing"
+        : "Cloudflare Worker edge ingress",
+    });
+  } else if (vercelHit) {
+    evidence.push({
+      nodeLabel: ingressLabel,
+      sourceFile: vercelHit.file,
+      reason: "Vercel Edge network deployment",
+    });
   } else {
-    detectedSummary.push("Application Service");
+    evidence.push({
+      nodeLabel: ingressLabel,
+      sourceFile: filesScanned[0] ?? "manifest",
+      reason: "Default HTTP/TLS edge entrypoint",
+    });
   }
 
-  const edges: Array<{ from: string; to: string; proto: string; pct: number; cb: boolean }> = [
+  const pkgBlob = blobs.find((b) => b.file.endsWith("package.json"));
+  const pyHit = findMatchingBlob(blobs, [/fastapi|flask|django/i]);
+  const nextHit = findMatchingBlob(blobs, [/"next"|"react"/i]);
+
+  if (isCloudflare && nextHit) {
+    detectedSummary.push("Next.js + Cloudflare Worker");
+    evidence.push({
+      nodeLabel: nodes[1].label,
+      sourceFile: pkgBlob?.file ?? wranglerBlob!.file,
+      reason: "Next.js frontend served alongside Cloudflare Worker API",
+    });
+  } else if (nextHit) {
+    detectedSummary.push("Next.js / React App");
+    evidence.push({
+      nodeLabel: nodes[1].label,
+      sourceFile: nextHit.file,
+      reason: "Detected Next.js / React framework dependency",
+    });
+  } else if (pyHit) {
+    detectedSummary.push("Python Web Backend");
+    evidence.push({
+      nodeLabel: nodes[1].label,
+      sourceFile: pyHit.file,
+      reason: `Detected ${pyHit.match} backend`,
+    });
+  } else {
+    detectedSummary.push(isCloudflare ? "Cloudflare Worker API" : "Application Service");
+    evidence.push({
+      nodeLabel: nodes[1].label,
+      sourceFile: filesScanned[0] ?? "manifest",
+      reason: "Primary application server",
+    });
+  }
+
+  const edges: DetectedEdge[] = [
     { from: "gw", to: "app", proto: "http", pct: 1.0, cb: false },
   ];
 
-  if (
-    combined.includes("redis") ||
-    combined.includes("upstash") ||
-    combined.includes("ioredis")
-  ) {
+  // 2. Cloudflare Primitives (Durable Objects, D1, KV, R2)
+  let addedSqliteOrPrimaryDb = false;
+  if (wranglerBlob) {
+    const doMatch = wranglerBlob.text.match(/"class_name"\s*:\s*"([A-Za-z0-9_]+)"|class_name\s*=\s*"([A-Za-z0-9_]+)"/);
+    if (/durable_objects/i.test(wranglerBlob.text) || doMatch) {
+      const className = doMatch?.[1] || doMatch?.[2] || "DurableObject";
+      const hasSqlite = /sqlite/i.test(wranglerBlob.text);
+      const label = hasSqlite ? `${className} (DO SQLite)` : `${className} (DO)`;
+      addedSqliteOrPrimaryDb = true;
+      detectedSummary.push(label);
+      nodes.push({
+        id: "do_store",
+        label,
+        kind: "postgres",
+        category: "data",
+        replicas: 2,
+        capacityRps: 14000,
+        baseLatencyMs: 8,
+        hitRate: 0,
+        costPerUnit: 110,
+      });
+      edges.push({ from: "app", to: "do_store", proto: "tcp", pct: 0.55, cb: false });
+      evidence.push({
+        nodeLabel: label,
+        sourceFile: wranglerBlob.file,
+        reason: hasSqlite
+          ? `durable_objects binding "${className}" with SQLite storage`
+          : `durable_objects binding "${className}"`,
+      });
+    }
+
+    if (/d1_databases/i.test(wranglerBlob.text)) {
+      addedSqliteOrPrimaryDb = true;
+      detectedSummary.push("Cloudflare D1");
+      nodes.push({
+        id: "d1",
+        label: "Cloudflare D1",
+        kind: "postgres",
+        category: "data",
+        replicas: 1,
+        capacityRps: 9000,
+        baseLatencyMs: 14,
+        hitRate: 0,
+        costPerUnit: 85,
+      });
+      edges.push({ from: "app", to: "d1", proto: "sql", pct: 0.65, cb: false });
+      evidence.push({
+        nodeLabel: "Cloudflare D1",
+        sourceFile: wranglerBlob.file,
+        reason: "d1_databases SQL binding configured",
+      });
+    }
+
+    if (/kv_namespaces/i.test(wranglerBlob.text)) {
+      detectedSummary.push("Cloudflare KV");
+      nodes.push({
+        id: "kv",
+        label: "Cloudflare KV",
+        kind: "redis",
+        category: "data",
+        replicas: 2,
+        capacityRps: 160000,
+        baseLatencyMs: 4,
+        hitRate: 0.85,
+        costPerUnit: 60,
+      });
+      edges.push({ from: "app", to: "kv", proto: "http", pct: 0.65, cb: true });
+      evidence.push({
+        nodeLabel: "Cloudflare KV",
+        sourceFile: wranglerBlob.file,
+        reason: "kv_namespaces global key-value cache",
+      });
+    }
+
+    if (/r2_buckets/i.test(wranglerBlob.text)) {
+      detectedSummary.push("Cloudflare R2");
+      nodes.push({
+        id: "r2",
+        label: "Cloudflare R2",
+        kind: "s3",
+        category: "data",
+        replicas: 1,
+        capacityRps: 95000,
+        baseLatencyMs: 16,
+        hitRate: 0,
+        costPerUnit: 70,
+      });
+      edges.push({ from: "app", to: "r2", proto: "http", pct: 0.25, cb: false });
+      evidence.push({
+        nodeLabel: "Cloudflare R2",
+        sourceFile: wranglerBlob.file,
+        reason: "r2_buckets object storage binding",
+      });
+    }
+  }
+
+  // 3. Redis Cache
+  const redisHit = findMatchingBlob(blobs, [
+    /"(?:ioredis|redis|@upstash\/redis)"|redis:|image:\s*redis/i,
+  ]);
+  if (redisHit && !nodes.some((n) => n.kind === "redis")) {
     detectedSummary.push("Redis Cache");
     nodes.push({
       id: "redis",
@@ -131,15 +382,19 @@ function buildProgramFromManifests(
       hitRate: 0.82,
       costPerUnit: 240,
     });
-    edges.push({ from: "app", to: "redis", proto: "tcp", pct: 0.85, cb: true });
+    edges.push({ from: "app", to: "redis", proto: "tcp", pct: 0.8, cb: true });
+    evidence.push({
+      nodeLabel: "Redis Cache",
+      sourceFile: redisHit.file,
+      reason: `Matched ${redisHit.match}`,
+    });
   }
 
-  if (
-    combined.includes("kafka") ||
-    combined.includes("bullmq") ||
-    combined.includes("rabbitmq") ||
-    combined.includes("celery")
-  ) {
+  // 4. Async Queue / Worker
+  const queueHit = findMatchingBlob(blobs, [
+    /"(?:bullmq|amqplib|kafkajs)"|celery|rabbitmq|kafka|queues/i,
+  ]);
+  if (queueHit) {
     detectedSummary.push("Async Queue / Worker");
     nodes.push({
       id: "queue",
@@ -149,6 +404,7 @@ function buildProgramFromManifests(
       replicas: 2,
       capacityRps: 80000,
       baseLatencyMs: 6,
+      hitRate: 0,
       costPerUnit: 320,
     });
     nodes.push({
@@ -159,65 +415,105 @@ function buildProgramFromManifests(
       replicas: 2,
       capacityRps: 7500,
       baseLatencyMs: 28,
+      hitRate: 0,
       costPerUnit: 140,
     });
-    edges.push({ from: "app", to: "queue", proto: "async", pct: 0.45, cb: false });
+    edges.push({ from: "app", to: "queue", proto: "async", pct: 0.35, cb: false });
     edges.push({ from: "queue", to: "worker", proto: "stream", pct: 1.0, cb: false });
+    evidence.push({
+      nodeLabel: "Async Job Queue",
+      sourceFile: queueHit.file,
+      reason: `Matched ${queueHit.match}`,
+    });
   }
 
-  if (
-    combined.includes("postgres") ||
-    combined.includes("prisma") ||
-    combined.includes("drizzle") ||
-    combined.includes("supabase") ||
-    combined.includes("mysql") ||
-    combined.includes("sqlite")
-  ) {
-    detectedSummary.push("Relational Database");
+  // 5. Traditional SQL / ORM Database (skip generic sqlite string inside wrangler.jsonc)
+  const nonWranglerBlobs = blobs.filter((b) => b !== wranglerBlob);
+  const dbHit = findMatchingBlob(nonWranglerBlobs, [
+    /"(?:@supabase\/supabase-js|@prisma\/client|prisma|drizzle-orm|pg|postgres|mysql2|mongoose|mongodb)"|datasource\s+db|image:\s*(?:postgres|mysql|mongo)/i,
+  ]);
+  if (dbHit) {
+    const label = dbHit.match.toLowerCase().includes("supabase")
+      ? "Supabase Postgres"
+      : dbHit.match.toLowerCase().includes("mongo")
+      ? "MongoDB Cluster"
+      : "Primary Database";
+    addedSqliteOrPrimaryDb = true;
+    detectedSummary.push(label);
     nodes.push({
       id: "db",
-      label: "Primary Database",
+      label,
       kind: "postgres",
       category: "data",
       replicas: 1,
       capacityRps: 9000,
       baseLatencyMs: 16,
+      hitRate: 0,
       costPerUnit: 520,
     });
-    const sourceForDb = nodes.some((n) => n.id === "redis") ? "redis" : "app";
+    const sourceForDb = nodes.some((n) => n.kind === "redis")
+      ? nodes.find((n) => n.kind === "redis")!.id
+      : "app";
     edges.push({
       from: sourceForDb,
       to: "db",
       proto: "sql",
-      pct: sourceForDb === "redis" ? 1.0 : 0.9,
+      pct: sourceForDb === "app" ? 0.7 : 1.0,
       cb: false,
+    });
+    evidence.push({
+      nodeLabel: label,
+      sourceFile: dbHit.file,
+      reason: `Matched database dependency ${dbHit.match}`,
     });
   }
 
-  if (
-    combined.includes("openai") ||
-    combined.includes("openui") ||
-    combined.includes("thesys") ||
-    combined.includes("anthropic") ||
-    combined.includes("nebius") ||
-    combined.includes("langchain")
-  ) {
-    detectedSummary.push("LLM / OpenUI Inference");
+  // 6. Specific AI SDK / Provider Detection (realistic ~16% of requests hit LLM endpoint)
+  const anthropicHit = findMatchingBlob(blobs, [/"@anthropic-ai\/sdk"|anthropic/i]);
+  const openuiHit = findMatchingBlob(blobs, [/"@openuidev\/|"@thesysdev\//i]);
+  const openaiHit = findMatchingBlob(blobs, [/"openai"|openai>=|openai==/i]);
+  const geminiHit = findMatchingBlob(blobs, [
+    /"@google\/genai"|"@google\/generative-ai"|google-generativeai/i,
+  ]);
+  const genericAiHit = findMatchingBlob(blobs, [/langchain|"ai"\s*:/i]);
+
+  if (openuiHit || anthropicHit || openaiHit || geminiHit || genericAiHit) {
+    const aiMatch = openuiHit ?? anthropicHit ?? openaiHit ?? geminiHit ?? genericAiHit!;
+    const aiLabel = openuiHit
+      ? "OpenUI Gateway"
+      : anthropicHit
+      ? "Anthropic Claude"
+      : openaiHit
+      ? "OpenAI API"
+      : geminiHit
+      ? "Gemini API"
+      : "AI Inference API";
+    detectedSummary.push(aiLabel);
     nodes.push({
       id: "llm",
-      label: "LLM / OpenUI Gateway",
+      label: aiLabel,
       kind: "llm",
       category: "service",
       replicas: 2,
-      capacityRps: 1800,
-      baseLatencyMs: 185,
-      costPerUnit: 650,
+      capacityRps: 2200,
+      baseLatencyMs: 210,
+      hitRate: 0,
+      costPerUnit: 620,
     });
-    edges.push({ from: "app", to: "llm", proto: "stream", pct: 0.5, cb: false });
+    edges.push({ from: "app", to: "llm", proto: "stream", pct: 0.16, cb: false });
+    evidence.push({
+      nodeLabel: aiLabel,
+      sourceFile: aiMatch.file,
+      reason: `Detected ${aiMatch.match} (~16% AI planner traffic share)`,
+    });
   }
 
-  if (combined.includes("qdrant") || combined.includes("pinecone") || combined.includes("pgvector")) {
-    detectedSummary.push("Vector Store");
+  // 7. Vector DB
+  const vecHit = findMatchingBlob(blobs, [
+    /qdrant|pinecone|pgvector|@pinecone-database/i,
+  ]);
+  if (vecHit) {
+    detectedSummary.push("Vector Index");
     nodes.push({
       id: "vec",
       label: "Vector Index",
@@ -226,47 +522,115 @@ function buildProgramFromManifests(
       replicas: 1,
       capacityRps: 12000,
       baseLatencyMs: 18,
+      hitRate: 0,
       costPerUnit: 350,
     });
-    edges.push({ from: "app", to: "vec", proto: "grpc", pct: 0.4, cb: false });
+    edges.push({ from: "app", to: "vec", proto: "grpc", pct: 0.3, cb: false });
+    evidence.push({
+      nodeLabel: "Vector Index",
+      sourceFile: vecHit.file,
+      reason: `Matched ${vecHit.match}`,
+    });
   }
 
-  if (combined.includes("stripe") || combined.includes("twilio") || combined.includes("resend")) {
-    detectedSummary.push("External SaaS API");
+  // 8. External Payments / Messaging SaaS
+  const extHit = findMatchingBlob(blobs, [/"(?:stripe|twilio|resend)"/i]);
+  if (extHit) {
+    const extLabel = extHit.match.toLowerCase().includes("stripe")
+      ? "Stripe Payments"
+      : extHit.match.toLowerCase().includes("resend")
+      ? "Resend Email"
+      : "Twilio API";
+    detectedSummary.push(extLabel);
     nodes.push({
       id: "ext",
-      label: "External Webhook/API",
+      label: extLabel,
       kind: "external",
       category: "service",
       replicas: 1,
       capacityRps: 14000,
       baseLatencyMs: 110,
+      hitRate: 0,
       costPerUnit: 0,
     });
-    edges.push({ from: "app", to: "ext", proto: "http", pct: 0.25, cb: false });
+    edges.push({ from: "app", to: "ext", proto: "http", pct: 0.15, cb: false });
+    evidence.push({
+      nodeLabel: extLabel,
+      sourceFile: extHit.file,
+      reason: `Matched external SDK ${extHit.match}`,
+    });
   }
 
-  // Ensure at least a fallback datastore if repo is frontend/library only
-  if (nodes.length === 2) {
-    detectedSummary.push("Static Asset Store / API");
+  // 9. Fallback Store if repo has no DB/storage manifest yet
+  if (!addedSqliteOrPrimaryDb && nodes.length === 2) {
+    detectedSummary.push("Static Asset Store");
     nodes.push({
       id: "s3",
-      label: "Asset & Registry Store",
+      label: "Asset Store",
       kind: "s3",
       category: "data",
       replicas: 1,
       capacityRps: 90000,
-      baseLatencyMs: 18,
+      baseLatencyMs: 16,
+      hitRate: 0,
       costPerUnit: 120,
     });
-    edges.push({ from: "app", to: "s3", proto: "http", pct: 0.7, cb: true });
+    edges.push({ from: "app", to: "s3", proto: "http", pct: 0.5, cb: true });
+    evidence.push({
+      nodeLabel: "Asset Store",
+      sourceFile: filesScanned[0] ?? "manifest",
+      reason: "Static asset & bundle serving store",
+    });
   }
+
+  // Calibrate realistic healthy baseline RPS via real physics engine
+  const graphNodes: TopologyNode[] = nodes.map((n) => ({
+    id: n.id,
+    label: n.label,
+    kind: n.kind,
+    category: n.category,
+    replicas: n.replicas,
+    capacityRps: n.capacityRps,
+    baseLatencyMs: n.baseLatencyMs,
+    hitRate: n.hitRate,
+    costPerUnit: n.costPerUnit,
+  }));
+  const graphEdges: TopologyEdge[] = edges.map((e) => ({
+    from: e.from,
+    to: e.to,
+    protocol: e.proto,
+    trafficPct: e.pct,
+    retryPolicy: "exp_backoff",
+    circuitBreaker: e.cb,
+  }));
+  const simGraph: TopologyGraph = {
+    title: repoSlug,
+    subtitle: `Scanned ${filesScanned.join(", ")}`,
+    nodes: graphNodes,
+    edges: graphEdges,
+  };
+
+  const maxSafeRps = Math.max(500, Math.round(computeMaxSafeRps(simGraph)));
+  const baselineRps = Math.max(
+    200,
+    Math.round((maxSafeRps * 0.36) / 100) * 100
+  );
+  // Sanity check that baseline simulation runs cleanly healthy
+  simulateTopology(simGraph, { rps: baselineRps });
+
+  const dialMin = Math.max(100, Math.round((baselineRps * 0.25) / 100) * 100);
+  const dialMax = Math.max(
+    baselineRps * 6,
+    Math.round((maxSafeRps * 3.2) / 500) * 500
+  );
+  const dialStep = dialMax >= 50000 ? 500 : 100;
 
   const faultTarget =
     nodes.find((n) => n.kind === "postgres") ??
     nodes.find((n) => n.kind === "llm") ??
     nodes[nodes.length - 1];
   const secondaryTarget =
+    nodes.find((n) => n.kind === "llm" && n.id !== faultTarget.id) ??
     nodes.find((n) => n.kind === "redis") ??
     nodes.find((n) => n.kind === "external") ??
     nodes[1];
@@ -279,7 +643,7 @@ function buildProgramFromManifests(
       const reps = n.id === "app" ? "$repApp" : String(n.replicas);
       return `${n.id} = ServiceNode(${JSON.stringify(n.id)}, ${JSON.stringify(n.label)}, ${JSON.stringify(n.kind)}, ${reps}, ${n.capacityRps}, ${n.baseLatencyMs}, ${n.costPerUnit})`;
     }
-    return `${n.id} = DataNode(${JSON.stringify(n.id)}, ${JSON.stringify(n.label)}, ${JSON.stringify(n.kind)}, ${n.replicas}, ${n.capacityRps}, ${n.baseLatencyMs}, ${n.hitRate ?? 0}, ${n.costPerUnit})`;
+    return `${n.id} = DataNode(${JSON.stringify(n.id)}, ${JSON.stringify(n.label)}, ${JSON.stringify(n.kind)}, ${n.replicas}, ${n.capacityRps}, ${n.baseLatencyMs}, ${n.hitRate}, ${n.costPerUnit})`;
   });
 
   const edgeLines = edges.map(
@@ -291,16 +655,16 @@ function buildProgramFromManifests(
   const brk2Label =
     secondaryTarget.kind === "redis"
       ? `Flush ${secondaryTarget.label}`
-      : `${secondaryTarget.label} +1.8s Lag`;
+      : `${secondaryTarget.label} +1.2s Lag`;
 
-  const program = `root = Topology(${JSON.stringify(`Repo: ${repoName}`)}, ${JSON.stringify(`Scanned ${filesScanned.join(", ") || "manifest"}`)}, [${nodeRefs.join(", ")}], [${edgeRefs.join(", ")}], [dial, repApp, brkMain, brkSec], [mP99, mErr, mCost, mSla, scope, alert, btnGauntlet])
-$rps = 8000
-$repApp = 2
+  const program = `root = Topology(${JSON.stringify(appDisplayBase)}, ${JSON.stringify(`Repo: ${repoSlug}`)}, [${nodeRefs.join(", ")}], [${edgeRefs.join(", ")}], [dial, repApp, brkMain, brkSec], [mP99, mErr, mCost, mSla, scope, alert, btnGauntlet])
+$rps = ${baselineRps}
+$repApp = ${nodes[1].replicas}
 $killMain = false
 $lagSec = false
 ${nodeLines.join("\n")}
 ${edgeLines.join("\n")}
-dial = TrafficDial("rps", "Repo Traffic Load (RPS)", 500, 100000, 500, $rps)
+dial = TrafficDial("rps", "Repo Traffic Load (RPS)", ${dialMin}, ${dialMax}, ${dialStep}, $rps)
 repApp = ReplicaControl("repApp", "app", "App Service Replicas", 1, 24, $repApp)
 brkMain = FaultBreaker("killMain", ${JSON.stringify(faultTarget.id)}, "crash", ${JSON.stringify(`Kill ${faultTarget.label}`)}, $killMain)
 brkSec = FaultBreaker("lagSec", ${JSON.stringify(secondaryTarget.id)}, ${JSON.stringify(brk2Type)}, ${JSON.stringify(brk2Label)}, $lagSec)
@@ -314,10 +678,17 @@ mErr = MetricCard("Error Rate", "" + @Round(err, 2), "%", err > 1 ? "danger" : "
 mCost = MetricCard("Monthly Burn", "$" + @Round(cost, 0), "/mo", "neutral")
 mSla = MetricCard("99.99% Budget", sla, "", err > 0.1 ? "danger" : "ok")
 scope = LatencyScope("Live Repo Telemetry Scope", p99, err, 400)
-alert = err > 1 || p99 > 600 ? FaultCallout("danger", "Bottleneck on " + @BottleneckNode($rps, mask), "Repo stack saturation detected.", "⚡ Auto-Harden Stack", @ToAssistant("Harden the saturated bottleneck in this repository architecture with caching, read replicas, or circuit breakers", {rps: $rps})) : null
+alert = err > 1 || p99 > 600 ? FaultCallout("danger", "Bottleneck on " + @BottleneckNode($rps, mask), "Repo stack saturation under stress test.", "Auto-Harden Stack", @ToAssistant("Harden the saturated bottleneck in this repository architecture with caching, read replicas, or circuit breakers", {rps: $rps})) : null
 btnGauntlet = FixButton("Run 5-Stage Chaos Gauntlet", "primary", @RunGauntlet())`;
 
-  return { program, detectedSummary, filesScanned };
+  return {
+    program,
+    detectedSummary,
+    filesScanned,
+    evidence,
+    baselineRps,
+    maxSafeRps,
+  };
 }
 
 export async function POST(req: NextRequest) {
@@ -332,12 +703,15 @@ export async function POST(req: NextRequest) {
 
     if (body.composeText?.trim()) {
       blobs.push({ file: "pasted-manifest", text: body.composeText.trim() });
-      titleName = "Imported Compose / Package";
+      titleName = "Imported Stack";
     } else if (body.repoUrl?.trim()) {
       const slug = parseGitHubSlug(body.repoUrl);
       if (!slug) {
         return Response.json(
-          { error: "Enter a valid GitHub repo URL (e.g. https://github.com/thesysdev/openui) or owner/repo." },
+          {
+            error:
+              "Enter a valid GitHub repo URL (e.g. https://github.com/compiler-aditya/muster) or owner/repo.",
+          },
           { status: 400 }
         );
       }
@@ -348,21 +722,29 @@ export async function POST(req: NextRequest) {
       }
 
       titleName = `${slug.owner}/${slug.repo}`;
-      const candidateFiles = [
+
+      // Discover manifests recursively across root & subdirs (e.g. worker/wrangler.jsonc),
+      // plus always probe common fallback paths in case GitHub Trees API is rate-limited.
+      const treePaths = await fetchRepoTreeManifests(slug.owner, slug.repo);
+      const fallbackPaths = [
+        "package.json",
+        "wrangler.jsonc",
+        "wrangler.toml",
+        "worker/wrangler.jsonc",
+        "worker/wrangler.toml",
         "docker-compose.yml",
         "docker-compose.yaml",
         "compose.yml",
-        "package.json",
         "requirements.txt",
         "pyproject.toml",
         "go.mod",
         "Cargo.toml",
-        "wrangler.jsonc",
         "prisma/schema.prisma",
       ];
+      const uniquePaths = Array.from(new Set([...treePaths, ...fallbackPaths])).slice(0, 14);
 
       const fetched = await Promise.all(
-        candidateFiles.map(async (f) => ({
+        uniquePaths.map(async (f) => ({
           file: f,
           text: await fetchRawFile(slug.owner, slug.repo, f),
         }))

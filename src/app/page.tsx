@@ -19,10 +19,14 @@ import {
 } from "@/lib/openui/activeGraph";
 import {
   FaultlineProvider,
+  type ImportRepoMeta,
   type PatchImpactSummary,
   type ThemeMode,
 } from "@/lib/openui/bridge";
-import { buildAddNodePatch } from "@/lib/openui/patchBuilder";
+import {
+  buildAddNodePatch,
+  buildDynamicHardenPatch,
+} from "@/lib/openui/patchBuilder";
 import {
   DEFAULT_STUDIO_CONFIG,
   getAccentTokens,
@@ -105,6 +109,7 @@ export default function FaultlinePage() {
 
   const [gauntletReport, setGauntletReport] = useState<GauntletReport | null>(null);
   const [patchImpact, setPatchImpact] = useState<PatchImpactSummary | null>(null);
+  const [importMeta, setImportMeta] = useState<ImportRepoMeta | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
   const [patchFlashIds, setPatchFlashIds] = useState<string[]>([]);
   const [shareCopied, setShareCopied] = useState(false);
@@ -205,6 +210,8 @@ export default function FaultlinePage() {
       const found = FAULTLINE_PRESETS.find((p) => p.id === id);
       if (!found) return;
       setBannerError(null);
+      setImportMeta(null);
+      setPatchImpact(null);
       telemetryAudio.playClick(true);
       commitNewProgram(found.program, { presetId: found.id, preserveState: false });
     },
@@ -256,6 +263,31 @@ export default function FaultlinePage() {
   );
 
   const handleInstantAutoHarden = useCallback(() => {
+    // On custom/imported architectures, synthesize a bottleneck-specific OpenUI patch
+    if (activePresetId === "custom" && parsedSnapshot.graph) {
+      const overrides = getActiveCanvasOverrides();
+      const currentSim = simulateTopology(parsedSnapshot.graph, {
+        rps: currentRps,
+        faults: overrides.faults,
+        replicaOverrides: overrides.replicas,
+      });
+      const dyn = buildDynamicHardenPatch(program, parsedSnapshot.graph, currentSim);
+      if (dyn) {
+        const merged = mergeStatements(program, dyn.patch);
+        const check = validateOpenUIProgram(merged);
+        if (check.valid) {
+          telemetryAudio.playPatchHeal();
+          computePatchImpact(program, merged, dyn.label);
+          commitNewProgram(merged, {
+            presetId: activePresetId,
+            patchText: dyn.patch,
+            preserveState: true,
+          });
+          return;
+        }
+      }
+    }
+
     const preset =
       FAULTLINE_PRESETS.find((p) => p.id === activePresetId) ?? FAULTLINE_PRESETS[0];
     const merged = mergeStatements(program, preset.hardenPatch);
@@ -269,7 +301,14 @@ export default function FaultlinePage() {
         preserveState: true,
       });
     }
-  }, [activePresetId, program, commitNewProgram, computePatchImpact]);
+  }, [
+    activePresetId,
+    parsedSnapshot.graph,
+    currentRps,
+    program,
+    commitNewProgram,
+    computePatchImpact,
+  ]);
 
   const handleAddNodePatch = useCallback(
     (
@@ -551,6 +590,8 @@ export default function FaultlinePage() {
           onOpenInspector={() => setShowInspector(true)}
           patchImpact={patchImpact}
           clearPatchImpact={() => setPatchImpact(null)}
+          importMeta={importMeta}
+          clearImportMeta={() => setImportMeta(null)}
         >
           <Renderer.Root
             key={rendererKey}
@@ -591,6 +632,17 @@ export default function FaultlinePage() {
           onImported={(data) => {
             telemetryAudio.playPatchHeal();
             setPatchImpact(null);
+            if (data.filesScanned && data.evidence) {
+              setImportMeta({
+                repo: data.repo,
+                filesScanned: data.filesScanned,
+                evidence: data.evidence,
+                baselineRps: data.baselineRps ?? 2000,
+                maxSafeRps: data.maxSafeRps ?? 6000,
+              });
+            } else {
+              setImportMeta(null);
+            }
             commitNewProgram(data.program, {
               presetId: "custom",
               preserveState: false,

@@ -742,8 +742,13 @@ export function TopologyCanvas({
                 </div>
               </div>
 
-              {/* Status Dot + Quick Hover Power Toggle */}
-              <div className="flex shrink-0 items-center gap-1.5">
+              {/* Status Dot cleanly visible; Hover Power Toggle floats over corner without stealing title width */}
+              <div className="relative flex h-5 w-5 shrink-0 items-center justify-end">
+                <span
+                  className={`h-2.5 w-2.5 rounded-full transition-opacity ${
+                    isOff ? "opacity-0" : "group-hover:opacity-0"
+                  } ${statusDotCls}`}
+                />
                 <button
                   type="button"
                   title={isOff ? `Turn ${node.label} back ON` : `Toggle ${node.label} OFF`}
@@ -752,16 +757,15 @@ export function TopologyCanvas({
                     e.stopPropagation();
                     onToggleNodePower(node.id, isOff ? "none" : "crash");
                   }}
-                  className={`inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-bold transition ${
+                  className={`absolute top-0 right-0 inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-bold shadow-xs transition ${
                     isOff
                       ? "border-red-500/60 bg-red-500 text-white opacity-100"
-                      : `opacity-0 group-hover:opacity-100 ${mood.edgePillCls}`
+                      : `pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 ${mood.edgePillCls}`
                   }`}
                 >
                   <Power className="h-2.5 w-2.5" />
                   <span>{isOff ? "OFF" : "ON"}</span>
                 </button>
-                <span className={`h-2.5 w-2.5 rounded-full ${statusDotCls}`} />
               </div>
             </div>
 

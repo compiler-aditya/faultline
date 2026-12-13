@@ -89,7 +89,7 @@ export function TopBar({
   const activePreset = FAULTLINE_PRESETS.find((p) => p.id === activePresetId);
   const currentTitle =
     activePreset?.name ??
-    (activePresetId === "custom" ? "Custom / Imported" : FAULTLINE_PRESETS[0].name);
+    (activePresetId === "custom" ? "Imported" : FAULTLINE_PRESETS[0].name);
 
   const toggleMenu = (name: "scenarios" | "style" | "more") => {
     setOpenMenu((prev) => (prev === name ? null : name));
@@ -110,41 +110,36 @@ export function TopBar({
         {/* Top-Left Island: Brand + Scenario Switcher */}
         <div className="pointer-events-auto relative">
           <div
-            className={`flex items-center gap-2.5 rounded-2xl border px-3 py-1.5 transition-all ${mood.islandCls}`}
+            className={`flex items-center gap-2 rounded-2xl border px-2.5 py-1.5 transition-all ${mood.islandCls}`}
           >
-            <div className="flex items-center gap-2.5 pr-1">
+            <div className="flex items-center gap-2 pr-0.5">
               <span
                 style={{ backgroundColor: accent.hex }}
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl font-mono text-xs font-extrabold text-white shadow-sm"
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl font-mono text-[11px] font-extrabold text-white shadow-sm"
               >
                 FL
               </span>
-              <div className="leading-tight">
-                <div className="text-[14px] font-extrabold tracking-tight">
-                  FAULTLINE
-                </div>
-                <div className={`hidden text-[11px] font-medium 2xl:block ${mood.mutedTextCls}`}>
-                  Live Backend Simulator
-                </div>
-              </div>
+              <span className="text-[14px] font-extrabold tracking-tight">
+                FAULTLINE
+              </span>
             </div>
 
-            <div className={`h-6 w-px ${mood.isDark ? "bg-white/12" : "bg-slate-200"}`} />
+            <div className={`h-5 w-px ${mood.isDark ? "bg-white/12" : "bg-slate-200"}`} />
 
             <button
               type="button"
               onClick={() => toggleMenu("scenarios")}
-              className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[13px] font-semibold transition ${mood.pillHoverCls}`}
+              className={`inline-flex items-center gap-1 rounded-xl px-2 py-1 text-[13px] font-semibold transition ${mood.pillHoverCls}`}
             >
-              <span className="max-w-[165px] truncate">{currentTitle}</span>
+              <span className="max-w-[120px] truncate">{currentTitle}</span>
               <ChevronDown
-                className={`h-4 w-4 transition-transform ${
+                className={`h-3.5 w-3.5 transition-transform ${
                   openMenu === "scenarios" ? "rotate-180" : ""
                 } ${mood.mutedTextCls}`}
               />
             </button>
 
-            <div className={`h-6 w-px ${mood.isDark ? "bg-white/12" : "bg-slate-200"}`} />
+            <div className={`h-5 w-px ${mood.isDark ? "bg-white/12" : "bg-slate-200"}`} />
 
             <button
               type="button"

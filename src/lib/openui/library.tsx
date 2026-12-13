@@ -14,6 +14,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Cpu,
+  FileSearch,
   Flame,
   LayoutGrid,
   Loader2,
@@ -674,6 +675,7 @@ const Topology = defineComponent({
     const [aiPrompt, setAiPrompt] = useState("");
     const [aiMode, setAiMode] = useState<"patch" | "create">("patch");
     const [addTargetNodeId, setAddTargetNodeId] = useState<string>("");
+    const [showScanEvidence, setShowScanEvidence] = useState(false);
 
     const mood = getMoodTokens(bridge.studio.mood);
     const accent = getAccentTokens(bridge.studio.accent);
@@ -865,7 +867,7 @@ const Topology = defineComponent({
         <div className="pointer-events-none absolute top-4 left-1/2 z-20 flex -translate-x-1/2 flex-col items-center gap-2">
           <div
             {...bindSource?.("subtitle")}
-            className={`pointer-events-auto flex items-center gap-2.5 rounded-2xl border px-3.5 py-1.5 transition-all ${mood.islandCls}`}
+            className={`pointer-events-auto flex items-center gap-2 rounded-2xl border px-3 py-1.5 transition-all ${mood.islandCls}`}
           >
             <div className="flex items-center gap-2">
               <span
@@ -952,11 +954,98 @@ const Topology = defineComponent({
             </button>
           </div>
 
-          {!bridge.hasInteracted && !bridge.selectedNodeId && !bridge.patchImpact && (
-            <div
-              className={`pointer-events-none hidden rounded-full border px-3.5 py-1 text-[12px] font-medium lg:block ${mood.islandCls} ${mood.mutedTextCls}`}
-            >
-              Drag cards anywhere, click to customize, or press Spike Load to watch failures cascade.
+          {!bridge.hasInteracted &&
+            !bridge.selectedNodeId &&
+            !bridge.patchImpact &&
+            !bridge.importMeta && (
+              <div
+                className={`pointer-events-none hidden rounded-full border px-3.5 py-1 text-[12px] font-medium lg:block ${mood.islandCls} ${mood.mutedTextCls}`}
+              >
+                Drag cards anywhere, click to customize, or press Spike Load to watch failures cascade.
+              </div>
+            )}
+
+          {bridge.importMeta && !bridge.patchImpact && (
+            <div className="relative flex flex-col items-center">
+              <div
+                className={`pointer-events-auto flex w-max max-w-[92vw] items-center gap-2 rounded-full border px-3.5 py-1 text-[12px] font-semibold whitespace-nowrap shadow-md ${mood.islandCls}`}
+              >
+                <FileSearch className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                <span>
+                  Scanned {bridge.importMeta.filesScanned.length} file
+                  {bridge.importMeta.filesScanned.length === 1 ? "" : "s"} in{" "}
+                  <strong className="font-bold">{bridge.importMeta.repo}</strong>
+                </span>
+                <span className={mood.mutedTextCls}>·</span>
+                <span className="hidden font-mono text-[11px] sm:inline">
+                  Calibrated @ {bridge.importMeta.baselineRps.toLocaleString()} RPS (Cap {bridge.importMeta.maxSafeRps.toLocaleString()}/s)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowScanEvidence((v) => !v)}
+                  style={{ color: accent.hex }}
+                  className="font-bold underline-offset-2 hover:underline"
+                >
+                  {showScanEvidence ? "Hide Details" : "View Scan Details"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowScanEvidence(false);
+                    bridge.clearImportMeta();
+                  }}
+                  aria-label="Dismiss scan summary"
+                  className={`rounded-full p-0.5 transition ${mood.pillHoverCls}`}
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              {showScanEvidence && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className={`pointer-events-auto mt-2 w-[min(92vw,520px)] rounded-2xl border p-4 shadow-2xl ${mood.popoverCls}`}
+                >
+                  <div className="mb-2.5 flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-[13px] font-bold">
+                        Why these services were modeled
+                      </div>
+                      <div className={`text-[11px] ${mood.mutedTextCls}`}>
+                        Parsed from {bridge.importMeta.filesScanned.join(", ")}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowScanEvidence(false)}
+                      className={`rounded-lg p-1 transition ${mood.pillHoverCls}`}
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+                  <div className="max-h-60 space-y-2 overflow-y-auto pr-0.5">
+                    {bridge.importMeta.evidence.map((item, idx) => (
+                      <div
+                        key={`${item.nodeLabel}-${idx}`}
+                        className={`rounded-xl border px-3 py-2 text-[12px] ${mood.innerSurfaceCls}`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold">{item.nodeLabel}</span>
+                          <span
+                            style={{ color: accent.hex }}
+                            className="font-mono text-[11px] font-semibold"
+                          >
+                            {item.sourceFile}
+                          </span>
+                        </div>
+                        <div className={`mt-0.5 text-[11px] ${mood.mutedTextCls}`}>
+                          {item.reason}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

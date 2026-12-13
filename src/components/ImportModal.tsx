@@ -5,8 +5,8 @@ import { FileCode2, Loader2, X } from "lucide-react";
 import { getAccentTokens, getMoodTokens, type StudioConfig } from "@/lib/studioThemes";
 
 const SAMPLE_REPOS = [
+  "https://github.com/compiler-aditya/muster",
   "https://github.com/thesysdev/openui",
-  "https://github.com/Pranav-Karra-3301/racksmith",
   "https://github.com/vercel/next.js",
 ];
 
@@ -28,6 +28,10 @@ export function ImportModal({
     program: string;
     repo: string;
     detectedSummary: string[];
+    filesScanned?: string[];
+    evidence?: Array<{ nodeLabel: string; sourceFile: string; reason: string }>;
+    baselineRps?: number;
+    maxSafeRps?: number;
   }) => void;
   onClose: () => void;
 }) {

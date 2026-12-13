@@ -1,4 +1,9 @@
-import type { EdgeProtocol, NodeKind } from "@/engine/types";
+import type {
+  EdgeProtocol,
+  NodeKind,
+  SimulationResult,
+  TopologyGraph,
+} from "@/engine/types";
 
 export interface AddNodeTemplate {
   kind: NodeKind;
@@ -189,4 +194,189 @@ export function buildAddNodePatch(
   const edgeDecl = `${edgeVar} = Edge("${opts.attachFromId}", "${nodeVar}", "${tpl.defaultProtocol}", 0.5, "exp_backoff", true)`;
 
   return `${nextRootLine}\n${nodeDecl}\n${edgeDecl}`;
+}
+
+/**
+ * Generates an architecture-aware OpenUI Lang 1.0 mergeStatements() patch
+ * tailored to the bottleneck of ANY imported or custom repository topology.
+ */
+export function buildDynamicHardenPatch(
+  currentProgram: string,
+  graph: TopologyGraph,
+  simulation: SimulationResult
+): { patch: string; label: string } | null {
+  const lines = currentProgram.split("\n");
+  const rootLine = lines.find((l) => /^\s*root\s*=\s*Topology\s*\(/.test(l));
+  if (!rootLine) return null;
+
+  const openIdx = rootLine.indexOf("(");
+  const closeIdx = rootLine.lastIndexOf(")");
+  if (openIdx === -1 || closeIdx <= openIdx) return null;
+
+  const args = splitTopLevelArgs(rootLine.slice(openIdx + 1, closeIdx));
+  if (args.length < 6) return null;
+
+  const nodesArg = args[2];
+  const edgesArg = args[3];
+  if (!nodesArg.startsWith("[") || !nodesArg.endsWith("]")) return null;
+  if (!edgesArg.startsWith("[") || !edgesArg.endsWith("]")) return null;
+
+  const existingVars = new Set<string>();
+  const nodeDeclById = new Map<
+    string,
+    { varName: string; kind: "ServiceNode" | "DataNode"; callArgs: string[] }
+  >();
+  const edgeDecls: Array<{ varName: string; callArgs: string[] }> = [];
+
+  for (const line of lines) {
+    const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$/);
+    if (!m) continue;
+    const varName = m[1];
+    const rhs = m[2].trim();
+    existingVars.add(varName);
+
+    const fnMatch = rhs.match(/^(ServiceNode|DataNode|Edge)\s*\((.*)\)\s*$/);
+    if (!fnMatch) continue;
+    const fnName = fnMatch[1];
+    const fnArgs = splitTopLevelArgs(fnMatch[2]);
+
+    if ((fnName === "ServiceNode" || fnName === "DataNode") && fnArgs.length >= 4) {
+      const id = fnArgs[0].replace(/^["']|["']$/g, "");
+      nodeDeclById.set(id, { varName, kind: fnName, callArgs: fnArgs });
+    } else if (fnName === "Edge" && fnArgs.length >= 6) {
+      edgeDecls.push({ varName, callArgs: fnArgs });
+    }
+  }
+
+  // Identify all stressed/saturated nodes (util >= 65% or fault/unhealthy) sorted highest-first
+  const stressedNodes = graph.nodes
+    .filter((n) => {
+      const m = simulation.nodeMetrics[n.id];
+      return m && (m.utilization >= 0.65 || m.status !== "healthy");
+    })
+    .sort(
+      (a, b) =>
+        (simulation.nodeMetrics[b.id]?.utilization ?? 0) -
+        (simulation.nodeMetrics[a.id]?.utilization ?? 0)
+    );
+
+  if (stressedNodes.length === 0) {
+    const fallbackNode =
+      graph.nodes.find((n) => n.id === simulation.bottleneckNodeId) ??
+      graph.nodes[graph.nodes.length - 1];
+    if (fallbackNode) stressedNodes.push(fallbackNode);
+  }
+  if (stressedNodes.length === 0) return null;
+
+  const patchLines: string[] = [];
+  let nodesInner = nodesArg.slice(1, -1).trim();
+  let edgesInner = edgesArg.slice(1, -1).trim();
+  const mutatedEdges = new Set<string>();
+  const patchLabels: string[] = [];
+
+  const allocVar = (prefix: string) => {
+    let i = 1;
+    while (existingVars.has(`${prefix}${i}`) || currentProgram.includes(`"${prefix}${i}"`)) {
+      i++;
+    }
+    const v = `${prefix}${i}`;
+    existingVars.add(v);
+    return v;
+  };
+
+  for (const targetNode of stressedNodes) {
+    const m = simulation.nodeMetrics[targetNode.id];
+    const currentReps = m?.replicas ?? targetNode.replicas;
+    const util = m?.utilization ?? 0.8;
+    const targetDecl = nodeDeclById.get(targetNode.id);
+
+    const incomingEdges = edgeDecls.filter(
+      (e) => e.callArgs[1].replace(/^["']|["']$/g, "") === targetNode.id
+    );
+    const alreadyCached = incomingEdges.some((e) => {
+      const fromId = e.callArgs[0].replace(/^["']|["']$/g, "");
+      return graph.nodes.find((n) => n.id === fromId)?.kind === "redis";
+    });
+
+    const willInsertCache =
+      !alreadyCached &&
+      (targetNode.kind === "llm" ||
+        targetNode.kind === "postgres" ||
+        targetNode.kind === "vector_db") &&
+      incomingEdges.length > 0;
+
+    // Aim to bring utilization well below 45% (Healthy green) in ONE click
+    const cacheReduction = willInsertCache ? 0.25 : 1.0;
+    const desiredReps = Math.min(
+      24,
+      Math.max(
+        currentReps + 2,
+        Math.ceil((Math.max(0.7, util) * cacheReduction * currentReps) / 0.42)
+      )
+    );
+
+    if (targetDecl) {
+      const repArg = targetDecl.callArgs[3];
+      if (repArg.startsWith("$")) {
+        patchLines.push(`${repArg} = ${desiredReps}`);
+      } else {
+        const nextArgs = [...targetDecl.callArgs];
+        nextArgs[3] = String(desiredReps);
+        patchLines.push(
+          `${targetDecl.varName} = ${targetDecl.kind}(${nextArgs.join(", ")})`
+        );
+      }
+    }
+
+    if (willInsertCache) {
+      const cacheKindLabel =
+        targetNode.kind === "llm" ? "Semantic Cache" : "Redis Read Cache";
+      const cacheHitRate = targetNode.kind === "llm" ? 0.78 : 0.85;
+      const cacheVar = allocVar(targetNode.kind === "llm" ? "semCache" : "redisCache");
+
+      patchLines.push(
+        `${cacheVar} = DataNode("${cacheVar}", "${cacheKindLabel}", "redis", 2, 160000, 2, ${cacheHitRate}, 280)`
+      );
+      nodesInner = nodesInner ? `${nodesInner}, ${cacheVar}` : cacheVar;
+
+      const primaryEdge = incomingEdges[0];
+      const callerArg = primaryEdge.callArgs[0];
+      const pctArg = primaryEdge.callArgs[3];
+      const origProto = primaryEdge.callArgs[2];
+
+      patchLines.push(
+        `${primaryEdge.varName} = Edge(${callerArg}, "${cacheVar}", "tcp", ${pctArg}, "none", true)`
+      );
+      mutatedEdges.add(primaryEdge.varName);
+
+      const missEdgeVar = allocVar("e_miss_");
+      patchLines.push(
+        `${missEdgeVar} = Edge("${cacheVar}", "${targetNode.id}", ${origProto}, 1.0, "exp_backoff", true)`
+      );
+      edgesInner = edgesInner ? `${edgesInner}, ${missEdgeVar}` : missEdgeVar;
+      patchLabels.push(cacheKindLabel);
+    } else {
+      for (const e of incomingEdges) {
+        if (mutatedEdges.has(e.varName)) continue;
+        mutatedEdges.add(e.varName);
+        const nextArgs = [...e.callArgs];
+        nextArgs[5] = "true";
+        patchLines.push(`${e.varName} = Edge(${nextArgs.join(", ")})`);
+      }
+      patchLabels.push(`${targetNode.label} ×${desiredReps}`);
+    }
+  }
+
+  const label = patchLabels.slice(0, 2).join(" + ") || "Auto-Harden Patch";
+
+  // Update Topology root subtitle and node/edge arrays
+  args[1] = `"Hardened · ${label}"`;
+  args[2] = `[${nodesInner}]`;
+  args[3] = `[${edgesInner}]`;
+  const nextRootLine = `root = Topology(${args.join(", ")})`;
+
+  return {
+    patch: [nextRootLine, ...patchLines].join("\n"),
+    label,
+  };
 }

@@ -4,7 +4,12 @@ import { FAULTLINE_PRESETS } from "../src/lib/openui/presets";
 import { validateOpenUIProgram } from "../src/lib/openui/guard";
 import { encodeShareHash, decodeShareHash } from "../src/lib/openui/share";
 import { getFaultlineSystemPrompt } from "../src/lib/openui/prompt";
-import { buildAddNodePatch } from "../src/lib/openui/patchBuilder";
+import {
+  buildAddNodePatch,
+  buildDynamicHardenPatch,
+} from "../src/lib/openui/patchBuilder";
+import { simulateTopology } from "../src/engine/physics";
+import { extractGraphFromParseResult } from "../src/lib/openui/activeGraph";
 
 describe("OpenUI Lang 1.0 Presets & Guard", () => {
   it("parses all 6 presets and their mergeStatements Harden patches with 0 errors", () => {
@@ -64,5 +69,45 @@ e1 = Edge("a", "missing", "http", 1.0, "none", false)`;
     expect(check.errors).toEqual([]);
     expect(check.valid).toBe(true);
     expect(merged).toContain('"Redis Cache"');
+  });
+
+  it("synthesizes a Semantic Cache harden patch for an imported LLM-bottlenecked repo", () => {
+    const importedLlmRepo = `root = Topology("Muster", "Repo: compiler-aditya/muster", [gw, app, do_store, llm], [e1, e2, e3], [dial, repApp, brkMain, brkSec], [])
+$rps = 25000
+$repApp = 3
+$killMain = false
+$lagSec = false
+gw = ServiceNode("gw", "Cloudflare Edge", "cdn", 2, 180000, 6, 80)
+app = ServiceNode("app", "Muster Worker", "api", $repApp, 11000, 12, 95)
+do_store = DataNode("do_store", "GroupRoom (DO SQLite)", "postgres", 2, 14000, 8, 0, 110)
+llm = ServiceNode("llm", "Anthropic Claude", "llm", 2, 2200, 210, 620)
+e1 = Edge("gw", "app", "http", 1, "exp_backoff", false)
+e2 = Edge("app", "do_store", "tcp", 0.55, "exp_backoff", false)
+e3 = Edge("app", "llm", "stream", 0.16, "exp_backoff", false)
+dial = TrafficDial("rps", "Repo Traffic Load (RPS)", 500, 100000, 500, $rps)
+repApp = ReplicaControl("repApp", "app", "App Service Replicas", 1, 24, $repApp)
+brkMain = FaultBreaker("killMain", "do_store", "crash", "Kill GroupRoom", $killMain)
+brkSec = FaultBreaker("lagSec", "llm", "latency", "Anthropic Claude +1.2s Lag", $lagSec)`;
+
+    const check = validateOpenUIProgram(importedLlmRepo);
+    expect(check.valid).toBe(true);
+    const graph = extractGraphFromParseResult(check.parseResult, { $rps: 35000 });
+    expect(graph).not.toBeNull();
+
+    const before = simulateTopology(graph!, { rps: 35000 });
+    expect(before.bottleneckNodeId).toBe("llm");
+
+    const dyn = buildDynamicHardenPatch(importedLlmRepo, graph!, before);
+    expect(dyn).not.toBeNull();
+    const merged = mergeStatements(importedLlmRepo, dyn!.patch);
+    const mergedCheck = validateOpenUIProgram(merged);
+    expect(mergedCheck.errors).toEqual([]);
+    expect(mergedCheck.valid).toBe(true);
+    expect(merged).toContain('"Semantic Cache"');
+
+    const afterGraph = extractGraphFromParseResult(mergedCheck.parseResult, { $rps: 35000 });
+    const after = simulateTopology(afterGraph!, { rps: 35000 });
+    expect(after.p99Ms).toBeLessThan(before.p99Ms);
+    expect(after.errorRatePct).toBeLessThanOrEqual(before.errorRatePct);
   });
 });

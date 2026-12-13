@@ -51,6 +51,20 @@ export interface PatchImpactSummary {
   label: string;
 }
 
+export interface ImportRepoEvidence {
+  nodeLabel: string;
+  sourceFile: string;
+  reason: string;
+}
+
+export interface ImportRepoMeta {
+  repo: string;
+  filesScanned: string[];
+  evidence: ImportRepoEvidence[];
+  baselineRps: number;
+  maxSafeRps: number;
+}
+
 interface FaultlineBridgeValue {
   theme: ThemeMode;
   setTheme: (t: ThemeMode) => void;
@@ -95,6 +109,8 @@ interface FaultlineBridgeValue {
   onOpenInspector: () => void;
   patchImpact: PatchImpactSummary | null;
   clearPatchImpact: () => void;
+  importMeta: ImportRepoMeta | null;
+  clearImportMeta: () => void;
   isPatching: boolean;
   patchFlashIds: string[];
   latestSimulation: SimulationResult | null;
@@ -121,6 +137,8 @@ export function FaultlineProvider({
   onOpenInspector,
   patchImpact,
   clearPatchImpact,
+  importMeta,
+  clearImportMeta,
 }: {
   children: React.ReactNode;
   theme: ThemeMode;
@@ -142,6 +160,8 @@ export function FaultlineProvider({
   onOpenInspector: () => void;
   patchImpact: PatchImpactSummary | null;
   clearPatchImpact: () => void;
+  importMeta: ImportRepoMeta | null;
+  clearImportMeta: () => void;
 }) {
   const [selectedNodeId, setSelectedNodeIdState] = useState<string | null>(null);
   const [activeDock, setActiveDockState] = useState<DockPanelId | null>(null);
@@ -412,6 +432,8 @@ export function FaultlineProvider({
       onOpenInspector,
       patchImpact,
       clearPatchImpact,
+      importMeta,
+      clearImportMeta,
       isPatching,
       patchFlashIds,
       latestSimulation,
@@ -458,6 +480,8 @@ export function FaultlineProvider({
       onOpenInspector,
       patchImpact,
       clearPatchImpact,
+      importMeta,
+      clearImportMeta,
       isPatching,
       patchFlashIds,
       latestSimulation,
