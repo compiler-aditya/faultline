@@ -6,6 +6,7 @@ import type { FaultType, NodeKind, SimulationResult } from "@/engine/types";
 import { telemetryAudio } from "@/engine/audio";
 import type { StudioConfig } from "@/lib/studioThemes";
 
+import type { LiveCheckResult } from "@/lib/liveCheck";
 export interface RegisteredReplicaBinding {
   targetId: string;
   min: number;
@@ -63,6 +64,8 @@ export interface ImportRepoMeta {
   evidence: ImportRepoEvidence[];
   baselineRps: number;
   maxSafeRps: number;
+  /** "user": the traffic number came from the user. "estimate": Fault Line guessed it. */
+  trafficSource?: "user" | "estimate";
 }
 
 interface FaultlineBridgeValue {
@@ -111,6 +114,9 @@ interface FaultlineBridgeValue {
   clearPatchImpact: () => void;
   importMeta: ImportRepoMeta | null;
   clearImportMeta: () => void;
+  /** Latest measurement of the deployed site (real, not modelled). */
+  live: LiveCheckResult | null;
+  onOpenLive: () => void;
   isPatching: boolean;
   patchFlashIds: string[];
   latestSimulation: SimulationResult | null;
@@ -139,6 +145,8 @@ export function FaultlineProvider({
   clearPatchImpact,
   importMeta,
   clearImportMeta,
+  live,
+  onOpenLive,
 }: {
   children: React.ReactNode;
   theme: ThemeMode;
@@ -162,6 +170,9 @@ export function FaultlineProvider({
   clearPatchImpact: () => void;
   importMeta: ImportRepoMeta | null;
   clearImportMeta: () => void;
+  /** Latest measurement of the deployed site (real, not modelled). */
+  live: LiveCheckResult | null;
+  onOpenLive: () => void;
 }) {
   const [selectedNodeId, setSelectedNodeIdState] = useState<string | null>(null);
   const [activeDock, setActiveDockState] = useState<DockPanelId | null>(null);
@@ -434,6 +445,8 @@ export function FaultlineProvider({
       clearPatchImpact,
       importMeta,
       clearImportMeta,
+      live,
+      onOpenLive,
       isPatching,
       patchFlashIds,
       latestSimulation,
@@ -482,6 +495,8 @@ export function FaultlineProvider({
       clearPatchImpact,
       importMeta,
       clearImportMeta,
+      live,
+      onOpenLive,
       isPatching,
       patchFlashIds,
       latestSimulation,

@@ -5,6 +5,7 @@ import type {
   GauntletStageResult,
   GradeLetter,
   TopologyGraph,
+  TopologyNode,
 } from "./types";
 
 function computeGrade(score: number): GradeLetter {
@@ -16,143 +17,266 @@ function computeGrade(score: number): GradeLetter {
   return "F";
 }
 
+// PASS: users would not notice. WARN: slow or a few errors, but still working.
+// FAIL: an outage (many requests fail, or the slowest take over five seconds).
 function scoreOutcome(errorRatePct: number, p99Ms: number): "PASS" | "WARN" | "FAIL" {
   if (errorRatePct <= 1.0 && p99Ms <= 800) return "PASS";
-  if (errorRatePct <= 8.0 && p99Ms <= 2500) return "WARN";
+  if (errorRatePct <= 8.0 && p99Ms <= 5000) return "WARN";
   return "FAIL";
 }
 
+const round1 = (n: number) => Math.round(n * 10) / 10;
+
+interface StageSpec {
+  id: string;
+  name: string;
+  description: string;
+  /** Multiple of today's traffic. */
+  loadMultiple: number;
+  /** The part this stage breaks; null when the stage only adds traffic. */
+  target: TopologyNode | null;
+  fault: FaultType;
+  faultSummary: string;
+  /** Shown when the system has no part this stage could break. */
+  skipReason: string | null;
+  fix: (bottleneck: string) => string;
+}
+
+/**
+ * A what-if stress test. It never touches a live site: it asks how this design would
+ * behave on five bad days, each sized from TODAY's traffic (`baselineRps`), so a small
+ * healthy project is tested against its own scale and not against internet-giant load.
+ */
 export function runChaosGauntlet(
   graph: TopologyGraph,
   baselineRps: number,
   replicaOverrides: Record<string, number> = {}
 ): GauntletReport {
-  const safeBase = Math.max(2000, baselineRps);
+  const todayRps = Math.max(1, Math.round(baselineRps));
   const maxSafeRps = computeMaxSafeRps(graph, {}, replicaOverrides);
 
-  const cacheNode = graph.nodes.find((n) => n.kind === "redis" || n.kind === "cdn");
-  const primaryDb = graph.nodes.find((n) => n.kind === "postgres" || n.kind === "vector_db") ?? graph.nodes[graph.nodes.length - 1];
+  const cacheNode = graph.nodes.find((n) => n.kind === "redis" || n.kind === "cdn") ?? null;
+  const primaryDb =
+    graph.nodes.find((n) => n.kind === "postgres" || n.kind === "vector_db") ?? null;
   const externalNode =
-    graph.nodes.find((n) => n.kind === "external" || n.kind === "llm") ??
-    graph.nodes.find((n) => n.kind === "worker") ??
-    graph.nodes[graph.nodes.length - 1];
-  const apiNode = graph.nodes.find((n) => n.kind === "api" || n.kind === "gateway") ?? graph.nodes[0];
+    graph.nodes.find((n) => n.kind === "external" || n.kind === "llm") ?? null;
+  // A part other parts call (so a circuit breaker in front of it can make a difference),
+  // preferring a service over the database and outside service already tested above.
+  const calledIds = new Set(graph.edges.map((e) => e.to));
+  const called = graph.nodes.filter((n) => calledIds.has(n.id));
+  const flakyNode =
+    called.find((n) => n.kind === "api" || n.kind === "worker" || n.kind === "gateway" || n.kind === "auth") ??
+    called.find((n) => n.id !== primaryDb?.id && n.id !== externalNode?.id) ??
+    called[0] ??
+    null;
 
-  const stagesSpec: Array<{
-    id: string;
-    name: string;
-    description: string;
-    rps: number;
-    faults: Record<string, FaultType>;
-    faultSummary: string;
-  }> = [
+  const stagesSpec: StageSpec[] = [
     {
       id: "hn-spike",
-      name: "10× HN Hug of Death",
-      description: "Sudden viral traffic surge hitting ingress.",
-      rps: Math.min(180000, Math.max(45000, safeBase * 3.5)),
-      faults: {},
-      faultSummary: "Traffic burst (3.5×–10×)",
+      name: "Traffic jumps 10×",
+      description:
+        "A launch, a sale or a viral post sends ten times today's traffic. Nothing is broken; there is just more of it.",
+      loadMultiple: 10,
+      target: null,
+      fault: "none",
+      faultSummary: "10× today's traffic",
+      skipReason: null,
+      fix: (b) => `Give ${b} more replicas, or put a cache or queue in front of it.`,
     },
     {
       id: "cache-flush",
-      name: "Thundering Herd",
-      description: "Cold cache eviction pushing 100% miss traffic downstream.",
-      rps: Math.max(15000, safeBase * 1.4),
-      faults: cacheNode ? { [cacheNode.id]: "cache_flush" } : {},
-      faultSummary: cacheNode ? `${cacheNode.label}: cache_flush` : "No cache layer (direct DB hit)",
+      name: "The cache goes cold",
+      description:
+        "The cache is emptied (a deploy or restart), so every request falls through to what sits behind it.",
+      loadMultiple: 1,
+      target: cacheNode,
+      fault: "cache_flush",
+      faultSummary: cacheNode ? `${cacheNode.label} emptied` : "",
+      skipReason: "This system has no cache or CDN, so there is nothing to empty.",
+      fix: (b) => `Give ${b} enough capacity to survive without the cache, or warm the cache before sending traffic.`,
     },
     {
       id: "az-blackout",
-      name: "Primary Storage Blackout",
-      description: "Hard crash on primary persistence or state store.",
-      rps: Math.max(10000, safeBase),
-      faults: primaryDb ? { [primaryDb.id]: "crash" } : {},
-      faultSummary: primaryDb ? `${primaryDb.label}: crash` : "No storage node",
+      name: "The main database goes down",
+      description: "The primary database crashes and stays down.",
+      loadMultiple: 1,
+      target: primaryDb,
+      fault: "crash",
+      faultSummary: primaryDb ? `${primaryDb.label} offline` : "",
+      skipReason: "This system has no database, so there is nothing to take down.",
+      fix: () =>
+        "Add a read replica or failover database, and circuit breakers so callers fail fast instead of piling up.",
     },
     {
       id: "brownout",
-      name: "Downstream 1.8s Brownout",
-      description: "Third-party API / model endpoint stalls for 1,800ms.",
-      rps: Math.max(12000, safeBase * 1.2),
-      faults: externalNode ? { [externalNode.id]: "latency" } : {},
-      faultSummary: externalNode ? `${externalNode.label}: +1800ms lag` : "No external dependency",
+      name: "An outside service gets slow",
+      description:
+        "A third-party API or model you call still answers, but takes 1.8 seconds longer each time.",
+      loadMultiple: 1,
+      target: externalNode,
+      fault: "latency",
+      faultSummary: externalNode ? `${externalNode.label} +1.8 s per call` : "",
+      skipReason: "This system calls no outside service, so there is nothing to slow down.",
+      fix: (b) =>
+        `Put a timeout and circuit breaker on calls to ${b}, or move that work to a background queue.`,
     },
     {
       id: "retry-storm",
-      name: "Cascading Retry Storm",
-      description: "30% packet loss triggering exponential client retries.",
-      rps: Math.max(18000, safeBase * 1.6),
-      faults: apiNode ? { [apiNode.id]: "packet_loss" } : {},
-      faultSummary: apiNode ? `${apiNode.label}: 35% packet loss` : "Ingress packet loss",
+      name: "A service starts dropping calls",
+      description:
+        "One internal part fails 35% of the calls it receives, and its callers retry, which multiplies the load.",
+      loadMultiple: 1,
+      target: flakyNode,
+      fault: "packet_loss",
+      faultSummary: flakyNode ? `${flakyNode.label} fails 35% of calls` : "",
+      skipReason: "No part of this system is called by another part, so there is nothing to test.",
+      fix: (b) =>
+        `Put a circuit breaker on calls to ${b} and cap retries, so a flaky part cannot drag its callers down.`,
     },
   ];
 
+  const baseSim = simulateTopology(graph, { rps: todayRps, replicaOverrides });
+
   const stages: GauntletStageResult[] = [];
   let totalPoints = 0;
+  let scoredStages = 0;
+  let totalWeight = 0;
   let worstP99Ms = 0;
   let worstErrorRatePct = 0;
 
   for (const spec of stagesSpec) {
-    const sim = simulateTopology(graph, {
-      rps: spec.rps,
-      faults: spec.faults,
-      replicaOverrides,
-    });
+    const stageRps = Math.round(todayRps * spec.loadMultiple);
+    const needsTarget = spec.fault !== "none";
+
+    if (needsTarget && !spec.target) {
+      stages.push({
+        id: spec.id,
+        name: spec.name,
+        description: spec.description,
+        injectedRps: stageRps,
+        loadMultiple: spec.loadMultiple,
+        faultSummary: "Not applicable",
+        p99Ms: 0,
+        errorRatePct: 0,
+        bottleneckNodeId: null,
+        outcome: "SKIP",
+        diagnosis: spec.skipReason ?? "Not applicable to this system.",
+        fix: null,
+      });
+      continue;
+    }
+
+    const faults: Record<string, FaultType> =
+      needsTarget && spec.target ? { [spec.target.id]: spec.fault } : {};
+    const sim = simulateTopology(graph, { rps: stageRps, faults, replicaOverrides });
 
     const outcome = scoreOutcome(sim.errorRatePct, sim.p99Ms);
-    if (outcome === "PASS") totalPoints += 20;
-    else if (outcome === "WARN") totalPoints += 11;
-    else totalPoints += 2;
+    scoredStages += 1;
+    // Surviving more traffic is the everyday risk, so it counts double.
+    const weight = spec.fault === "none" ? 2 : 1;
+    totalWeight += weight;
+    if (outcome === "PASS") totalPoints += 20 * weight;
+    else if (outcome === "WARN") totalPoints += 11 * weight;
+    else totalPoints += 2 * weight;
 
     worstP99Ms = Math.max(worstP99Ms, sim.p99Ms);
     worstErrorRatePct = Math.max(worstErrorRatePct, sim.errorRatePct);
 
-    const bNode = sim.bottleneckNodeId
-      ? graph.nodes.find((n) => n.id === sim.bottleneckNodeId)?.label ?? sim.bottleneckNodeId
-      : "none";
+    // When a part is deliberately broken, that part is the story; otherwise it is whatever saturated.
+    const bNode =
+      spec.target?.label ??
+      (sim.bottleneckNodeId
+        ? graph.nodes.find((n) => n.id === sim.bottleneckNodeId)?.label ?? sim.bottleneckNodeId
+        : "the system");
 
-    const diagnosis =
-      outcome === "PASS"
-        ? `Absorbed ${spec.rps.toLocaleString()} RPS within SLA (${sim.p99Ms}ms P99).`
-        : outcome === "WARN"
-          ? `Degraded on ${bNode} (${sim.errorRatePct}% drops, ${sim.p99Ms}ms P99).`
-          : `Cascaded at ${bNode} — ${sim.errorRatePct}% 5xx drops at ${sim.p99Ms}ms P99.`;
+    const p99 = Math.round(sim.p99Ms).toLocaleString();
+    const err = round1(sim.errorRatePct);
+    let diagnosis: string;
+    if (outcome === "PASS") {
+      diagnosis = `Survived. Slowest requests took ${p99} ms and ${err}% failed.`;
+    } else if (spec.fault === "crash") {
+      diagnosis = `${outcome === "FAIL" ? "Outage" : "Partly working"}. With ${bNode} offline, ${err}% of requests failed.`;
+    } else if (spec.fault === "latency") {
+      diagnosis =
+        err <= 1
+          ? `Slow, but nothing failed. Requests that use ${bNode} took about ${p99} ms.`
+          : `Requests that use ${bNode} took about ${p99} ms and ${err}% failed.`;
+    } else if (spec.fault === "packet_loss") {
+      diagnosis = `${outcome === "FAIL" ? "Outage" : "Degraded"}. ${err}% of all requests failed because ${bNode} kept dropping calls.`;
+    } else {
+      diagnosis =
+        outcome === "WARN"
+          ? `Struggled but stayed up. ${bNode} was the weak point: slowest requests took ${p99} ms and ${err}% failed.`
+          : `Outage. ${bNode} could not keep up: slowest requests took ${p99} ms and ${err}% failed.`;
+    }
 
     stages.push({
       id: spec.id,
       name: spec.name,
       description: spec.description,
-      injectedRps: Math.round(spec.rps),
+      injectedRps: stageRps,
+      loadMultiple: spec.loadMultiple,
       faultSummary: spec.faultSummary,
-      p99Ms: sim.p99Ms,
-      errorRatePct: sim.errorRatePct,
+      p99Ms: Math.round(sim.p99Ms),
+      errorRatePct: err,
       bottleneckNodeId: sim.bottleneckNodeId,
       outcome,
       diagnosis,
+      fix: outcome === "PASS" ? null : spec.fix(bNode),
     });
   }
 
-  // Bonus / penalty for architectural headroom & circuit breakers
+  // Small bonuses for circuit breakers and for headroom above today's traffic.
   const cbRatio =
     graph.edges.length > 0
       ? graph.edges.filter((e) => e.circuitBreaker).length / graph.edges.length
       : 0;
-  const headroomBonus = maxSafeRps >= 50000 ? 6 : maxSafeRps >= 25000 ? 3 : 0;
+  const headroomMultiple = maxSafeRps / todayRps;
+  const headroomBonus = headroomMultiple >= 10 ? 6 : headroomMultiple >= 4 ? 3 : 0;
+  const stageScore = totalWeight > 0 ? (totalPoints / (totalWeight * 20)) * 90 : 0;
   const score = Math.max(
     0,
-    Math.min(100, Math.round(totalPoints * 0.9 + cbRatio * 10 + headroomBonus))
+    Math.min(100, Math.round(stageScore + cbRatio * 10 + headroomBonus))
   );
   const grade = computeGrade(score);
-  const baseSim = simulateTopology(graph, { rps: baselineRps, replicaOverrides });
 
   const passCount = stages.filter((s) => s.outcome === "PASS").length;
-  const summary = `${passCount}/5 chaos stages passed · Max safe throughput ${maxSafeRps.toLocaleString()} RPS · Worst P99 ${Math.round(worstP99Ms)}ms`;
+
+  // One plain sentence: is the risk load, or things breaking?
+  const spike = stages[0];
+  const failing = stages
+    .slice(1)
+    .filter((s) => s.outcome === "WARN" || s.outcome === "FAIL")
+    .map((s) => s.name.charAt(0).toLowerCase() + s.name.slice(1));
+  let verdict: string;
+  if (spike.outcome !== "PASS") {
+    verdict =
+      baseSim.overallStatus === "healthy"
+        ? "Healthy at today's traffic, but a 10× jump would overload it."
+        : "Already under strain at today's traffic.";
+  } else if (failing.length === 0) {
+    verdict = "Handles today's traffic, a 10× jump and every failure tested.";
+  } else {
+    verdict = `Handles today's traffic and a 10× jump. The weak spots are failures, not load. It would struggle if ${failing.join(", or if ")}.`;
+  }
+  const headroomText =
+    headroomMultiple >= 1.05
+      ? `about ${round1(headroomMultiple).toLocaleString()}× today's traffic`
+      : "less than today's traffic";
+  const summary = `${passCount} of ${scoredStages} what-if tests survived · handles about ${Math.round(maxSafeRps).toLocaleString()} requests/s before failing (${headroomText})`;
 
   return {
     title: graph.title,
     grade,
     score,
+    verdict,
+    baseline: {
+      rps: todayRps,
+      p99Ms: Math.round(baseSim.p99Ms),
+      errorRatePct: round1(baseSim.errorRatePct),
+      status: baseSim.overallStatus,
+    },
+    scoredStages,
     maxSafeRps,
     worstP99Ms: Math.round(worstP99Ms),
     worstErrorRatePct: Math.round(worstErrorRatePct * 100) / 100,

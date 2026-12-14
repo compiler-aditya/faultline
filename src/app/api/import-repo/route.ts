@@ -2,6 +2,7 @@ import { NextRequest } from "next/server";
 import { computeMaxSafeRps, simulateTopology } from "@/engine/physics";
 import type { EdgeProtocol, TopologyEdge, TopologyGraph, TopologyNode } from "@/engine/types";
 import { validateOpenUIProgram } from "@/lib/openui/guard";
+import { readSession } from "@/lib/githubAuth";
 
 export const runtime = "nodejs";
 
@@ -32,13 +33,15 @@ function parseGitHubSlug(input: string): { owner: string; repo: string } | null 
   return null;
 }
 
-function githubHeaders(): Record<string, string> {
+/** `userToken` is the signed-in user's GitHub token; it wins over the server's shared one. */
+function githubHeaders(userToken?: string | null): Record<string, string> {
   const headers: Record<string, string> = {
     "User-Agent": "faultline-openui",
     Accept: "application/vnd.github+json",
   };
-  if (process.env.GITHUB_TOKEN) {
-    headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+  const token = userToken || process.env.GITHUB_TOKEN;
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
   }
   return headers;
 }
@@ -46,11 +49,35 @@ function githubHeaders(): Record<string, string> {
 const INTERESTING_MANIFEST_RE =
   /^(?:[^/]+\/)?(?:package\.json|docker-compose(?:\.[^/]+)?\.ya?ml|compose\.ya?ml|wrangler\.(?:jsonc?|toml)|requirements\.txt|pyproject\.toml|go\.mod|Cargo\.toml|vercel\.json|fly\.toml)$|^prisma\/schema\.prisma$|^supabase\/config\.toml$|^drizzle\.config\.(?:ts|js|mjs)$/i;
 
-async function fetchRepoTreeManifests(owner: string, repo: string): Promise<string[]> {
+/** The "Website" a repo lists on GitHub, used as the default address for the live check. */
+async function fetchRepoHomepage(
+  owner: string,
+  repo: string,
+  userToken?: string | null
+): Promise<string | null> {
+  try {
+    const res = await fetch(`https://api.github.com/repos/${owner}/${repo}`, {
+      headers: githubHeaders(userToken),
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { homepage?: string | null };
+    const homepage = (data.homepage ?? "").trim();
+    return /^https?:\/\//i.test(homepage) ? homepage : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchRepoTreeManifests(
+  owner: string,
+  repo: string,
+  userToken?: string | null
+): Promise<string[]> {
   try {
     const url = `https://api.github.com/repos/${owner}/${repo}/git/trees/HEAD?recursive=1`;
     const res = await fetch(url, {
-      headers: githubHeaders(),
+      headers: githubHeaders(userToken),
       signal: AbortSignal.timeout(3500),
     });
     if (!res.ok) return [];
@@ -75,8 +102,27 @@ async function fetchRepoTreeManifests(owner: string, repo: string): Promise<stri
 async function fetchRawFile(
   owner: string,
   repo: string,
-  filePath: string
+  filePath: string,
+  userToken?: string | null
 ): Promise<string | null> {
+  // Signed in: read through the API, which works for private repos and any default branch.
+  if (userToken) {
+    try {
+      const encodedPath = filePath.split("/").map(encodeURIComponent).join("/");
+      const res = await fetch(
+        `https://api.github.com/repos/${owner}/${repo}/contents/${encodedPath}`,
+        {
+          headers: { ...githubHeaders(userToken), Accept: "application/vnd.github.raw+json" },
+          signal: AbortSignal.timeout(4000),
+        }
+      );
+      if (res.ok) return await res.text();
+      if (res.status === 404) return null;
+    } catch {
+      // Fall through to the public raw host.
+    }
+  }
+
   const branches = ["main", "master"];
   const headers = { "User-Agent": "faultline-openui" } as Record<string, string>;
   if (process.env.GITHUB_TOKEN) {
@@ -150,9 +196,17 @@ interface DetectedEdge {
   cb: boolean;
 }
 
+/** Peak requests per second the user says the system really gets (1 to 1,000,000), or null. */
+function parseRealRps(value: unknown): number | null {
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.min(1_000_000, Math.max(1, Math.round(n)));
+}
+
 function buildProgramFromManifests(
   repoSlug: string,
-  blobs: Array<{ file: string; text: string }>
+  blobs: Array<{ file: string; text: string }>,
+  realRps: number | null = null
 ): {
   program: string;
   detectedSummary: string[];
@@ -160,6 +214,7 @@ function buildProgramFromManifests(
   evidence: ImportEvidenceItem[];
   baselineRps: number;
   maxSafeRps: number;
+  trafficSource: "user" | "estimate";
 } {
   const shortRepo = repoSlug.includes("/")
     ? repoSlug.split("/").pop() || repoSlug
@@ -611,19 +666,27 @@ function buildProgramFromManifests(
   };
 
   const maxSafeRps = Math.max(500, Math.round(computeMaxSafeRps(simGraph)));
-  const baselineRps = Math.max(
+  // The repo tells us the shape of the system, never how busy it is. If the user gave
+  // their real peak traffic we start there; otherwise we fall back to a labelled estimate.
+  const estimatedRps = Math.max(
     200,
     Math.round((maxSafeRps * 0.36) / 100) * 100
   );
+  const baselineRps = realRps ?? estimatedRps;
+  const trafficSource: "user" | "estimate" = realRps ? "user" : "estimate";
   // Sanity check that baseline simulation runs cleanly healthy
   simulateTopology(simGraph, { rps: baselineRps });
 
-  const dialMin = Math.max(100, Math.round((baselineRps * 0.25) / 100) * 100);
   const dialMax = Math.max(
-    baselineRps * 6,
+    baselineRps * 12,
     Math.round((maxSafeRps * 3.2) / 500) * 500
   );
-  const dialStep = dialMax >= 50000 ? 500 : 100;
+  const dialStep =
+    baselineRps < 20 ? 1 : baselineRps < 200 ? 10 : dialMax >= 50000 ? 500 : 100;
+  const dialMin = Math.max(
+    dialStep,
+    Math.floor((baselineRps * 0.25) / dialStep) * dialStep
+  );
 
   const faultTarget =
     nodes.find((n) => n.kind === "postgres") ??
@@ -688,6 +751,7 @@ btnGauntlet = FixButton("Run 5-Stage Chaos Gauntlet", "primary", @RunGauntlet())
     evidence,
     baselineRps,
     maxSafeRps,
+    trafficSource,
   };
 }
 
@@ -696,7 +760,12 @@ export async function POST(req: NextRequest) {
     const body = (await req.json()) as {
       repoUrl?: string;
       composeText?: string;
+      realRps?: number;
     };
+    const realRps = parseRealRps(body.realRps);
+    // A signed-in user's token lets the import read their private repos.
+    const session = readSession(req.cookies);
+    const userToken = session?.token ?? null;
 
     const blobs: Array<{ file: string; text: string }> = [];
     let titleName = "Custom Stack";
@@ -715,7 +784,8 @@ export async function POST(req: NextRequest) {
           { status: 400 }
         );
       }
-      const key = `${slug.owner}/${slug.repo}`.toLowerCase();
+      // The cache is per user when signed in, so one person's private repo is never served to another.
+      const key = `${slug.owner}/${slug.repo}@${realRps ?? "est"}#${session?.login ?? ""}`.toLowerCase();
       const cached = repoCache.get(key);
       if (cached && Date.now() - cached.ts < CACHE_TTL_MS) {
         return Response.json(cached.payload);
@@ -725,7 +795,10 @@ export async function POST(req: NextRequest) {
 
       // Discover manifests recursively across root & subdirs (e.g. worker/wrangler.jsonc),
       // plus always probe common fallback paths in case GitHub Trees API is rate-limited.
-      const treePaths = await fetchRepoTreeManifests(slug.owner, slug.repo);
+      const [treePaths, homepage] = await Promise.all([
+        fetchRepoTreeManifests(slug.owner, slug.repo, userToken),
+        fetchRepoHomepage(slug.owner, slug.repo, userToken),
+      ]);
       const fallbackPaths = [
         "package.json",
         "wrangler.jsonc",
@@ -746,7 +819,7 @@ export async function POST(req: NextRequest) {
       const fetched = await Promise.all(
         uniquePaths.map(async (f) => ({
           file: f,
-          text: await fetchRawFile(slug.owner, slug.repo, f),
+          text: await fetchRawFile(slug.owner, slug.repo, f, userToken),
         }))
       );
 
@@ -759,13 +832,15 @@ export async function POST(req: NextRequest) {
       if (blobs.length === 0) {
         return Response.json(
           {
-            error: `Could not read public manifest files from ${titleName}. Verify the repository is public or paste your docker-compose.yml / package.json directly.`,
+            error: session
+              ? `Could not read any config files from ${titleName}. Check the name, and that you signed in with private repos included if it is private.`
+              : `Could not read public manifest files from ${titleName}. If it is private, sign in with GitHub and include private repos, or paste your docker-compose.yml / package.json directly.`,
           },
           { status: 404 }
         );
       }
 
-      const built = buildProgramFromManifests(titleName, blobs);
+      const built = buildProgramFromManifests(titleName, blobs, realRps);
       const check = validateOpenUIProgram(built.program);
       if (!check.valid) {
         return Response.json(
@@ -777,6 +852,7 @@ export async function POST(req: NextRequest) {
       const payload = {
         ...built,
         repo: titleName,
+        homepage,
       };
       repoCache.set(key, { ts: Date.now(), payload });
       return Response.json(payload);
@@ -787,7 +863,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const built = buildProgramFromManifests(titleName, blobs);
+    const built = buildProgramFromManifests(titleName, blobs, realRps);
     const check = validateOpenUIProgram(built.program);
     if (!check.valid) {
       return Response.json(

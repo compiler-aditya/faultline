@@ -28,17 +28,23 @@ import {
   Sparkles,
   X,
   Zap,
+  Gauge,
 } from "lucide-react";
 import { z } from "zod/v4";
 import { telemetryAudio } from "@/engine/audio";
 import { simulateTopology } from "@/engine/physics";
-import type { FaultType } from "@/engine/types";
+import type { FaultType, NodeKind } from "@/engine/types";
 import { NodeDrawer } from "@/components/NodeDrawer";
 import { TopologyCanvas } from "@/components/TopologyCanvas";
 import { getAccentTokens, getMoodTokens } from "@/lib/studioThemes";
 import { extractGraphFromElements, setActiveGraph } from "./activeGraph";
 import { useFaultlineBridge, type DockPanelId } from "./bridge";
-import { ADD_NODE_TEMPLATES } from "./patchBuilder";
+import {
+  ADD_NODE_TEMPLATES,
+  addTargetsFor,
+  defaultAddTarget,
+  describeAdd,
+} from "./patchBuilder";
 import {
   DataNodeProps,
   EdgeProps,
@@ -675,6 +681,7 @@ const Topology = defineComponent({
     const [aiPrompt, setAiPrompt] = useState("");
     const [aiMode, setAiMode] = useState<"patch" | "create">("patch");
     const [addTargetNodeId, setAddTargetNodeId] = useState<string>("");
+    const [addKind, setAddKind] = useState<NodeKind>("redis");
     const [showScanEvidence, setShowScanEvidence] = useState(false);
 
     const mood = getMoodTokens(bridge.studio.mood);
@@ -978,7 +985,11 @@ const Topology = defineComponent({
                 </span>
                 <span className={mood.mutedTextCls}>·</span>
                 <span className="hidden font-mono text-[11px] sm:inline">
-                  Calibrated @ {bridge.importMeta.baselineRps.toLocaleString()} RPS (Cap {bridge.importMeta.maxSafeRps.toLocaleString()}/s)
+                  {bridge.importMeta.trafficSource === "user"
+                    ? "Your traffic"
+                    : "Estimated traffic"}{" "}
+                  {bridge.importMeta.baselineRps.toLocaleString()} req/s · model handles about{" "}
+                  {bridge.importMeta.maxSafeRps.toLocaleString()}/s
                 </span>
                 <button
                   type="button"
@@ -1197,83 +1208,112 @@ const Topology = defineComponent({
         </div>
 
         {/* Pop-Up + Add Service / Data Node Builder (OpenUI mergeStatements) */}
-        {bridge.activeDock === "add" && (
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className={`absolute bottom-[78px] left-1/2 z-30 w-[min(94vw,540px)] -translate-x-1/2 rounded-2xl border p-4 transition-all duration-150 ${mood.popoverCls}`}
-          >
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <PlusCircle className="h-4 w-4" style={{ color: accent.hex }} />
-                <span className="text-[14px] font-bold">Add Service or Data Node</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <label className={`text-[11px] font-semibold ${mood.mutedTextCls}`} htmlFor="wire-after-select">
-                  Wire after:
-                </label>
-                <select
-                  id="wire-after-select"
-                  value={
-                    addTargetNodeId && graph.nodes.some((n) => n.id === addTargetNodeId)
-                      ? addTargetNodeId
-                      : graph.nodes.find((n) => n.kind === "api" || n.kind === "gateway")?.id ??
-                        graph.nodes[0]?.id ??
-                        ""
-                  }
-                  onChange={(e) => setAddTargetNodeId(e.target.value)}
-                  className={`rounded-lg border px-2 py-1 text-[12px] font-semibold outline-none ${mood.innerSurfaceCls}`}
-                >
-                  {graph.nodes.map((n) => (
-                    <option key={n.id} value={n.id}>
-                      {n.label}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  onClick={() => bridge.setActiveDock(null)}
-                  className={`rounded-lg p-1 transition ${mood.pillHoverCls}`}
-                  aria-label="Close Add Node drawer"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2">
-              {ADD_NODE_TEMPLATES.map((tpl) => (
-                <button
-                  key={tpl.label}
-                  type="button"
-                  onClick={() => {
-                    const fallbackTarget =
-                      graph.nodes.find((n) => n.kind === "api" || n.kind === "gateway")?.id ??
-                      graph.nodes[0]?.id ??
-                      "api";
-                    const chosenTarget =
-                      addTargetNodeId && graph.nodes.some((n) => n.id === addTargetNodeId)
-                        ? addTargetNodeId
-                        : fallbackTarget;
-                    bridge.onAddNodePatch(tpl.kind, tpl.label, tpl.category, chosenTarget);
-                    bridge.setActiveDock(null);
-                  }}
-                  className={`rounded-xl border p-3 text-left transition ${mood.innerSurfaceCls} ${mood.pillHoverCls}`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[13px] font-bold">{tpl.label}</span>
-                    <span
-                      style={{ color: accent.hex }}
-                      className="text-[10px] font-bold uppercase"
-                    >
-                      + Patch
-                    </span>
+        {bridge.activeDock === "add" &&
+          (() => {
+            const tpl =
+              ADD_NODE_TEMPLATES.find((t) => t.kind === addKind) ?? ADD_NODE_TEMPLATES[0];
+            const targets = addTargetsFor(tpl.kind, graph);
+            const targetId =
+              addTargetNodeId && targets.some((n) => n.id === addTargetNodeId)
+                ? addTargetNodeId
+                : defaultAddTarget(tpl.kind, graph);
+            const targetLabel =
+              graph.nodes.find((n) => n.id === targetId)?.label ?? "the system";
+            const placement = describeAdd(tpl.kind, targetLabel);
+            return (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className={`absolute bottom-[78px] left-1/2 z-30 w-[min(94vw,560px)] -translate-x-1/2 rounded-2xl border p-4 transition-all duration-150 ${mood.popoverCls}`}
+              >
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <PlusCircle className="h-4 w-4" style={{ color: accent.hex }} />
+                    <span className="text-[14px] font-bold">Add a part to this system</span>
                   </div>
-                  <div className={`mt-0.5 text-[11px] ${mood.mutedTextCls}`}>{tpl.desc}</div>
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
+                  <button
+                    type="button"
+                    onClick={() => bridge.setActiveDock(null)}
+                    className={`rounded-lg p-1 transition ${mood.pillHoverCls}`}
+                    aria-label="Close Add drawer"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+                <p className={`mb-3 text-[12px] ${mood.mutedTextCls}`}>
+                  1. Pick what to add. 2. Pick where it goes. The numbers on the canvas update at once.
+                </p>
+
+                <div className="grid grid-cols-2 gap-2">
+                  {ADD_NODE_TEMPLATES.map((option) => {
+                    const selected = option.kind === tpl.kind;
+                    return (
+                      <button
+                        key={option.label}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() => {
+                          setAddKind(option.kind);
+                          setAddTargetNodeId("");
+                        }}
+                        style={
+                          selected
+                            ? { borderColor: accent.hex, backgroundColor: accent.glowRgba }
+                            : undefined
+                        }
+                        className={`rounded-xl border p-3 text-left transition ${mood.innerSurfaceCls} ${
+                          selected ? "" : mood.pillHoverCls
+                        }`}
+                      >
+                        <div className="text-[13px] font-bold">{option.label}</div>
+                        <div className={`mt-0.5 text-[11px] ${mood.mutedTextCls}`}>
+                          {option.desc}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className={`mt-3 rounded-xl border p-3 ${mood.innerSurfaceCls}`}>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="text-[12px] font-bold" htmlFor="add-target-select">
+                      {placement.verb}
+                    </label>
+                    <select
+                      id="add-target-select"
+                      value={targetId}
+                      onChange={(e) => setAddTargetNodeId(e.target.value)}
+                      className={`rounded-lg border px-2 py-1 text-[12px] font-semibold outline-none ${mood.innerSurfaceCls}`}
+                    >
+                      {targets.map((n) => (
+                        <option key={n.id} value={n.id}>
+                          {n.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <p className={`mt-1.5 text-[12px] leading-relaxed ${mood.mutedTextCls}`}>
+                    {placement.effect}
+                  </p>
+                </div>
+
+                <div className="mt-3 flex justify-end">
+                  <button
+                    type="button"
+                    disabled={!targetId}
+                    onClick={() => {
+                      bridge.onAddNodePatch(tpl.kind, tpl.label, tpl.category, targetId);
+                      bridge.setActiveDock(null);
+                    }}
+                    style={{ backgroundColor: accent.hex }}
+                    className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-[13px] font-bold text-white shadow-sm transition hover:opacity-95 disabled:opacity-50"
+                  >
+                    <PlusCircle className="h-4 w-4" />
+                    Add {tpl.label}
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
 
         {/* Pop-Up Ask AI Architect Popover */}
         {bridge.activeDock === "ai" && (
@@ -1490,6 +1530,33 @@ const Topology = defineComponent({
               <span className={`font-mono text-[11px] font-bold tabular-nums ${mood.mutedTextCls}`}>
                 {Math.round(simulation.p99Ms)}ms
               </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                bridge.setActiveDock(null);
+                bridge.onOpenLive();
+              }}
+              title="Measure your live site and compare it with the model"
+              className={`inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-[13px] font-semibold transition ${mood.pillHoverCls}`}
+            >
+              {bridge.live?.medianMs != null ? (
+                <span
+                  aria-hidden="true"
+                  className={`h-2 w-2 shrink-0 rounded-full ${
+                    bridge.live.ok ? "bg-emerald-500" : "bg-red-500"
+                  }`}
+                />
+              ) : (
+                <Gauge className="h-4 w-4" />
+              )}
+              <span>Live</span>
+              {bridge.live?.medianMs != null && (
+                <span className={`font-mono text-[11px] font-bold tabular-nums ${mood.mutedTextCls}`}>
+                  {bridge.live.medianMs.toLocaleString()}ms
+                </span>
+              )}
             </button>
 
             <button

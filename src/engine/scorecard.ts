@@ -120,12 +120,18 @@ export function renderScorecardPng(
 
   ctx.fillStyle = "#F4F6F8";
   ctx.font = "bold 15px ui-monospace, SFMono-Regular, Menlo, monospace";
-  ctx.fillText("5-STAGE CHAOS GAUNTLET", 68, 366);
+  ctx.fillText("WHAT-IF STRESS TEST", 68, 366);
 
   report.stages.forEach((st, i) => {
     const sy = 388 + i * 36;
     const badgeColor =
-      st.outcome === "PASS" ? "#10B981" : st.outcome === "WARN" ? "#F59E0B" : "#EF4444";
+      st.outcome === "PASS"
+        ? "#10B981"
+        : st.outcome === "WARN"
+          ? "#F59E0B"
+          : st.outcome === "SKIP"
+            ? "#64748B"
+            : "#EF4444";
 
     ctx.fillStyle = badgeColor;
     ctx.fillRect(68, sy, 56, 24);

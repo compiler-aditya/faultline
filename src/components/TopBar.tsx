@@ -12,12 +12,14 @@ import {
   Palette,
   Share2,
   Sparkles,
+  Trash2,
   Trophy,
   Undo2,
   Volume2,
   VolumeX,
 } from "lucide-react";
 import { FAULTLINE_PRESETS } from "@/lib/openui/presets";
+import type { SavedSystem } from "@/lib/savedSystems";
 import {
   getAccentTokens,
   getMoodTokens,
@@ -45,6 +47,10 @@ function GitHubLogo({ className }: { className?: string }) {
 export function TopBar({
   activePresetId,
   onSelectPreset,
+  savedSystems,
+  activeSystemId,
+  onSelectSystem,
+  onDeleteSystem,
   onOpenImport,
   onRunGauntlet,
   onOpenExport,
@@ -63,6 +69,10 @@ export function TopBar({
 }: {
   activePresetId: string;
   onSelectPreset: (id: string) => void;
+  savedSystems: SavedSystem[];
+  activeSystemId: string | null;
+  onSelectSystem: (id: string) => void;
+  onDeleteSystem: (id: string) => void;
   onOpenImport: () => void;
   onRunGauntlet: () => void;
   onOpenExport: () => void;
@@ -87,9 +97,12 @@ export function TopBar({
   const accent = getAccentTokens(studio.accent);
 
   const activePreset = FAULTLINE_PRESETS.find((p) => p.id === activePresetId);
+  const activeSystem = savedSystems.find((sys) => sys.id === activeSystemId);
   const currentTitle =
+    activeSystem?.name ??
     activePreset?.name ??
-    (activePresetId === "custom" ? "Imported" : FAULTLINE_PRESETS[0].name);
+    (activePresetId === "custom" ? "Shared system" : FAULTLINE_PRESETS[0].name);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const toggleMenu = (name: "scenarios" | "style" | "more") => {
     setOpenMenu((prev) => (prev === name ? null : name));
@@ -131,7 +144,7 @@ export function TopBar({
               onClick={() => toggleMenu("scenarios")}
               className={`inline-flex items-center gap-1 rounded-xl px-2 py-1 text-[13px] font-semibold transition ${mood.pillHoverCls}`}
             >
-              <span className="max-w-[120px] truncate">{currentTitle}</span>
+              <span className="max-w-[150px] truncate">{currentTitle}</span>
               <ChevronDown
                 className={`h-3.5 w-3.5 transition-transform ${
                   openMenu === "scenarios" ? "rotate-180" : ""
@@ -161,11 +174,97 @@ export function TopBar({
               className={`absolute top-full left-0 mt-2.5 w-[356px] rounded-2xl border p-2.5 ${mood.popoverCls}`}
             >
               <div className={`px-2.5 pb-2 text-[11px] font-semibold tracking-wider uppercase ${mood.mutedTextCls}`}>
-                Architecture Scenarios
+                Your systems
+              </div>
+              {savedSystems.length === 0 ? (
+                <p className={`px-2.5 pb-2 text-[12px] ${mood.mutedTextCls}`}>
+                  Nothing saved yet. Import a GitHub repo and it stays here until you delete it.
+                </p>
+              ) : (
+                <div className="mb-1 flex max-h-[220px] flex-col gap-1 overflow-y-auto">
+                  {savedSystems.map((sys) => {
+                    const selected = sys.id === activeSystemId;
+                    const confirming = confirmDeleteId === sys.id;
+                    return (
+                      <div
+                        key={sys.id}
+                        style={
+                          selected
+                            ? {
+                                borderColor: accent.hex,
+                                backgroundColor: accent.glowRgba,
+                              }
+                            : undefined
+                        }
+                        className={`flex items-center gap-1 rounded-xl border border-transparent pr-1.5 transition ${
+                          selected ? "" : mood.pillHoverCls
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSelectSystem(sys.id);
+                            setConfirmDeleteId(null);
+                            setOpenMenu(null);
+                          }}
+                          className="min-w-0 flex-1 px-3 py-2 text-left"
+                        >
+                          <div className="truncate text-[13px] font-bold">{sys.name}</div>
+                          <div className={`truncate text-[11px] ${mood.mutedTextCls}`}>
+                            {sys.source === "github"
+                              ? "GitHub repo"
+                              : sys.source === "paste"
+                                ? "Pasted config"
+                                : "Designed with AI"}
+                            {" · saved "}
+                            {new Date(sys.updatedAt).toLocaleDateString(undefined, {
+                              month: "short",
+                              day: "numeric",
+                            })}
+                          </div>
+                        </button>
+                        {confirming ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onDeleteSystem(sys.id);
+                                setConfirmDeleteId(null);
+                              }}
+                              className="rounded-lg bg-red-600 px-2 py-1 text-[11px] font-bold text-white transition hover:bg-red-500"
+                            >
+                              Delete
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              className={`rounded-lg px-2 py-1 text-[11px] font-semibold transition ${mood.pillHoverCls}`}
+                            >
+                              Keep
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(sys.id)}
+                            aria-label={`Delete ${sys.name}`}
+                            title="Delete this saved system"
+                            className={`rounded-lg p-1.5 transition ${mood.pillHoverCls} ${mood.mutedTextCls}`}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              <div className={`mt-1 border-t px-2.5 pt-2.5 pb-2 text-[11px] font-semibold tracking-wider uppercase ${mood.subtleBorderCls} ${mood.mutedTextCls}`}>
+                Example systems
               </div>
               <div className="flex flex-col gap-1">
                 {FAULTLINE_PRESETS.map((preset) => {
-                  const selected = preset.id === activePresetId;
+                  const selected = !activeSystemId && preset.id === activePresetId;
                   return (
                     <button
                       key={preset.id}

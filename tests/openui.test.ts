@@ -7,6 +7,7 @@ import { getFaultlineSystemPrompt } from "../src/lib/openui/prompt";
 import {
   buildAddNodePatch,
   buildDynamicHardenPatch,
+  defaultAddTarget,
 } from "../src/lib/openui/patchBuilder";
 import { simulateTopology } from "../src/engine/physics";
 import { extractGraphFromParseResult } from "../src/lib/openui/activeGraph";
@@ -69,6 +70,58 @@ e1 = Edge("a", "missing", "http", 1.0, "none", false)`;
     expect(check.errors).toEqual([]);
     expect(check.valid).toBe(true);
     expect(merged).toContain('"Redis Cache"');
+  });
+
+  it("puts a cache in front of the database so it actually shields it", () => {
+    const base = FAULTLINE_PRESETS[0].program;
+    const before = extractGraphFromParseResult(validateOpenUIProgram(base).parseResult, {})!;
+    const patch = buildAddNodePatch(base, {
+      kind: "redis",
+      label: "Redis Cache",
+      category: "data",
+      attachFromId: "db",
+    })!;
+    const check = validateOpenUIProgram(mergeStatements(base, patch));
+    expect(check.errors).toEqual([]);
+    const after = extractGraphFromParseResult(check.parseResult, {})!;
+
+    // The API no longer calls the database directly: it calls the cache, which calls the database.
+    expect(after.edges.some((e) => e.from === "api" && e.to === "db")).toBe(false);
+    expect(after.edges.some((e) => e.from === "api" && e.to === "redis_1")).toBe(true);
+    expect(after.edges.some((e) => e.from === "redis_1" && e.to === "db")).toBe(true);
+
+    const load = (g: typeof before) =>
+      simulateTopology(g, { rps: 14000 }).nodeMetrics.db.incomingRps;
+    expect(load(after)).toBeLessThan(load(before) * 0.25);
+  });
+
+  it("adds a read replica that takes most of the database's load", () => {
+    const base = FAULTLINE_PRESETS[0].program;
+    const before = extractGraphFromParseResult(validateOpenUIProgram(base).parseResult, {})!;
+    const patch = buildAddNodePatch(base, {
+      kind: "postgres",
+      label: "Postgres Replica",
+      category: "data",
+      attachFromId: "db",
+    })!;
+    const check = validateOpenUIProgram(mergeStatements(base, patch));
+    expect(check.errors).toEqual([]);
+    const after = extractGraphFromParseResult(check.parseResult, {})!;
+    const load = (g: typeof before, id: string) =>
+      simulateTopology(g, { rps: 14000 }).nodeMetrics[id].incomingRps;
+    expect(load(after, "db")).toBeCloseTo(load(before, "db") * 0.3, 0);
+    expect(load(after, "postgres_1")).toBeCloseTo(load(before, "db") * 0.7, 0);
+  });
+
+  it("picks a default place for each new part that already helps", () => {
+    const graph = extractGraphFromParseResult(
+      validateOpenUIProgram(FAULTLINE_PRESETS[0].program).parseResult,
+      {}
+    )!;
+    expect(defaultAddTarget("redis", graph)).toBe("db");
+    expect(defaultAddTarget("postgres", graph)).toBe("db");
+    expect(defaultAddTarget("cdn", graph)).toBe("cdn");
+    expect(defaultAddTarget("api", graph)).toBe("gw");
   });
 
   it("synthesizes a Semantic Cache harden patch for an imported LLM-bottlenecked repo", () => {

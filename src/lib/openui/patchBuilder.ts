@@ -22,7 +22,7 @@ export const ADD_NODE_TEMPLATES: AddNodeTemplate[] = [
     kind: "redis",
     category: "data",
     label: "Redis Cache",
-    desc: "Sub-2ms memory read shield (85% hit)",
+    desc: "Answers repeat reads from memory so the database is not asked again",
     capacityRps: 180000,
     baseLatencyMs: 2,
     hitRate: 0.85,
@@ -33,7 +33,7 @@ export const ADD_NODE_TEMPLATES: AddNodeTemplate[] = [
     kind: "kafka",
     category: "data",
     label: "Kafka Queue",
-    desc: "Async event buffer for burst smoothing",
+    desc: "A waiting line that spreads a burst of work out over time",
     capacityRps: 120000,
     baseLatencyMs: 6,
     hitRate: 0,
@@ -44,7 +44,7 @@ export const ADD_NODE_TEMPLATES: AddNodeTemplate[] = [
     kind: "postgres",
     category: "data",
     label: "Postgres Replica",
-    desc: "Read-scaled relational SQL store",
+    desc: "A copy of a database that takes the read traffic",
     capacityRps: 20000,
     baseLatencyMs: 14,
     hitRate: 0,
@@ -55,7 +55,7 @@ export const ADD_NODE_TEMPLATES: AddNodeTemplate[] = [
     kind: "api",
     category: "service",
     label: "Compute API",
-    desc: "Horizontally scalable HTTP/gRPC tier",
+    desc: "A new backend service that another service calls",
     capacityRps: 6500,
     baseLatencyMs: 20,
     hitRate: 0,
@@ -66,7 +66,7 @@ export const ADD_NODE_TEMPLATES: AddNodeTemplate[] = [
     kind: "llm",
     category: "service",
     label: "AI Inference",
-    desc: "Token-heavy LLM reasoning cluster",
+    desc: "An AI model service that another service calls",
     capacityRps: 4000,
     baseLatencyMs: 190,
     hitRate: 0,
@@ -77,7 +77,7 @@ export const ADD_NODE_TEMPLATES: AddNodeTemplate[] = [
     kind: "cdn",
     category: "service",
     label: "Edge CDN",
-    desc: "Global anycast edge cache & WAF",
+    desc: "Serves pages and files from servers near the visitor",
     capacityRps: 250000,
     baseLatencyMs: 8,
     hitRate: 0.72,
@@ -124,10 +124,130 @@ function splitTopLevelArgs(inner: string): string[] {
   return args;
 }
 
+/** Where a newly added part goes relative to the part the user picked. */
+export type AddPlacement = "in_front_of" | "replica_of" | "called_by";
+
+/** Caches, CDNs and queues shield what is behind them; a replica shares a database's load. */
+export function placementFor(kind: NodeKind): AddPlacement {
+  if (kind === "redis" || kind === "cdn" || kind === "kafka") return "in_front_of";
+  if (kind === "postgres") return "replica_of";
+  return "called_by";
+}
+
+const isDatabase = (kind: NodeKind) => kind === "postgres" || kind === "vector_db";
+
+/** The parts a given kind can sensibly attach to (a replica needs a database). */
+export function addTargetsFor(
+  kind: NodeKind,
+  graph: TopologyGraph
+): TopologyGraph["nodes"] {
+  if (placementFor(kind) === "replica_of") {
+    const dbs = graph.nodes.filter((n) => isDatabase(n.kind));
+    if (dbs.length > 0) return dbs;
+  }
+  return graph.nodes;
+}
+
+/** The most useful place to put a new part, so the default choice already helps. */
+export function defaultAddTarget(kind: NodeKind, graph: TopologyGraph): string {
+  const first = graph.nodes[0]?.id ?? "";
+  const hasIncoming = new Set(graph.edges.map((e) => e.to));
+  const byKind = (...kinds: NodeKind[]) =>
+    graph.nodes.find((n) => kinds.includes(n.kind))?.id;
+
+  switch (kind) {
+    case "redis":
+      return byKind("postgres", "vector_db") ?? byKind("llm", "external") ?? first;
+    case "kafka":
+      return byKind("postgres", "worker") ?? byKind("vector_db") ?? first;
+    case "cdn":
+      return graph.nodes.find((n) => !hasIncoming.has(n.id))?.id ?? first;
+    case "postgres":
+      return byKind("postgres", "vector_db") ?? first;
+    default:
+      return byKind("api", "gateway") ?? first;
+  }
+}
+
+/** Plain-language label and one-sentence effect for the Add menu. */
+export function describeAdd(
+  kind: NodeKind,
+  targetLabel: string
+): { verb: string; effect: string } {
+  switch (kind) {
+    case "redis":
+      return {
+        verb: "Put in front of",
+        effect: `Requests to ${targetLabel} go through the cache first. About 85% are answered from memory and never reach ${targetLabel}.`,
+      };
+    case "cdn":
+      return {
+        verb: "Put in front of",
+        effect: `Visitors reach the CDN first. About 72% of requests are served from the edge and never reach ${targetLabel}.`,
+      };
+    case "kafka":
+      return {
+        verb: "Put in front of",
+        effect: `Work for ${targetLabel} waits in a queue first, so a burst is spread out instead of hitting ${targetLabel} all at once.`,
+      };
+    case "postgres":
+      return {
+        verb: "Read replica of",
+        effect: `A copy of ${targetLabel} that takes about 70% of its load (the reads). Writes still go to ${targetLabel}.`,
+      };
+    case "llm":
+      return {
+        verb: "Called by",
+        effect: `A new AI model service. ${targetLabel} sends half of its requests to it.`,
+      };
+    default:
+      return {
+        verb: "Called by",
+        effect: `A new service. ${targetLabel} sends half of its requests to it.`,
+      };
+  }
+}
+
+interface ParsedEdgeLine {
+  varName: string;
+  from: string;
+  to: string;
+  protocol: string;
+  pct: number;
+  retry: string;
+  breaker: string;
+}
+
+const EDGE_LINE_RE =
+  /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*Edge\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*([0-9.]+)\s*,\s*"([^"]+)"\s*,\s*(true|false)\s*\)\s*$/;
+
+function parseEdgeLines(lines: string[]): ParsedEdgeLine[] {
+  const out: ParsedEdgeLine[] = [];
+  for (const line of lines) {
+    const m = line.match(EDGE_LINE_RE);
+    if (!m) continue;
+    out.push({
+      varName: m[1],
+      from: m[2],
+      to: m[3],
+      protocol: m[4],
+      pct: Number(m[5]),
+      retry: m[6],
+      breaker: m[7],
+    });
+  }
+  return out;
+}
+
+const pctText = (n: number) => String(Math.round(n * 1000) / 1000);
+
 /**
- * Generates a deterministic 3-line OpenUI Lang 1.0 mergeStatements() patch
- * that declares a new ServiceNode/DataNode, wires an Edge from `attachFromId`,
- * and appends both references to `root = Topology(...)`.
+ * Generates a deterministic OpenUI Lang 1.0 mergeStatements() patch that adds a new
+ * ServiceNode/DataNode where it actually does its job:
+ *   - a cache, CDN or queue is spliced IN FRONT OF the chosen part (its callers are re-routed),
+ *   - a database replica takes the read share of the chosen database's traffic,
+ *   - a service is called by the chosen part.
+ * `attachFromId` is the part the user picked.
  */
 export function buildAddNodePatch(
   currentProgram: string,
@@ -136,6 +256,7 @@ export function buildAddNodePatch(
     label: string;
     category: "service" | "data";
     attachFromId: string;
+    placement?: AddPlacement;
   }
 ): string | null {
   const lines = currentProgram.split("\n");
@@ -164,11 +285,15 @@ export function buildAddNodePatch(
   }
   const nodeVar = `${opts.kind}_${idx}`;
 
-  let edgeIdx = 1;
-  while (existingVars.has(`e_add_${edgeIdx}`)) {
-    edgeIdx++;
-  }
-  const edgeVar = `e_add_${edgeIdx}`;
+  let edgeCounter = 1;
+  const newEdgeVars: string[] = [];
+  const nextEdgeVar = () => {
+    while (existingVars.has(`e_add_${edgeCounter}`)) edgeCounter++;
+    const name = `e_add_${edgeCounter}`;
+    existingVars.add(name);
+    newEdgeVars.push(name);
+    return name;
+  };
 
   const tpl =
     ADD_NODE_TEMPLATES.find((t) => t.kind === opts.kind) ?? ADD_NODE_TEMPLATES[0];
@@ -178,11 +303,46 @@ export function buildAddNodePatch(
   if (!nodesArg.startsWith("[") || !nodesArg.endsWith("]")) return null;
   if (!edgesArg.startsWith("[") || !edgesArg.endsWith("]")) return null;
 
+  const target = opts.attachFromId;
+  const incoming = parseEdgeLines(lines).filter((e) => e.to === target);
+  let placement = opts.placement ?? placementFor(opts.kind);
+  // A replica needs existing callers to share; without them it is just a new downstream part.
+  if (placement === "replica_of" && incoming.length === 0) placement = "called_by";
+
+  const edgeDecls: string[] = [];
+  if (placement === "in_front_of") {
+    // Re-route every caller of the target through the new part, then on to the target.
+    for (const e of incoming) {
+      edgeDecls.push(
+        `${e.varName} = Edge("${e.from}", "${nodeVar}", "${tpl.defaultProtocol}", ${pctText(e.pct)}, "${e.retry}", ${e.breaker})`
+      );
+    }
+    const onward = incoming[0]?.protocol ?? "http";
+    edgeDecls.push(
+      `${nextEdgeVar()} = Edge("${nodeVar}", "${target}", "${onward}", 1, "none", true)`
+    );
+  } else if (placement === "replica_of") {
+    // Writes (about 30%) stay on the primary; reads (about 70%) move to the replica.
+    for (const e of incoming) {
+      edgeDecls.push(
+        `${e.varName} = Edge("${e.from}", "${target}", "${e.protocol}", ${pctText(e.pct * 0.3)}, "${e.retry}", ${e.breaker})`
+      );
+      edgeDecls.push(
+        `${nextEdgeVar()} = Edge("${e.from}", "${nodeVar}", "${tpl.defaultProtocol}", ${pctText(e.pct * 0.7)}, "${e.retry}", true)`
+      );
+    }
+  } else {
+    edgeDecls.push(
+      `${nextEdgeVar()} = Edge("${target}", "${nodeVar}", "${tpl.defaultProtocol}", 0.5, "exp_backoff", true)`
+    );
+  }
+
   const nodesInner = nodesArg.slice(1, -1).trim();
   const edgesInner = edgesArg.slice(1, -1).trim();
+  const addedEdges = newEdgeVars.join(", ");
 
   args[2] = nodesInner ? `[${nodesInner}, ${nodeVar}]` : `[${nodeVar}]`;
-  args[3] = edgesInner ? `[${edgesInner}, ${edgeVar}]` : `[${edgeVar}]`;
+  args[3] = edgesInner ? `[${edgesInner}, ${addedEdges}]` : `[${addedEdges}]`;
 
   const nextRootLine = `root = Topology(${args.join(", ")})`;
   const safeLabel = opts.label.replace(/"/g, "'");
@@ -191,9 +351,36 @@ export function buildAddNodePatch(
       ? `${nodeVar} = DataNode("${nodeVar}", "${safeLabel}", "${opts.kind}", 2, ${tpl.capacityRps}, ${tpl.baseLatencyMs}, ${tpl.hitRate}, ${tpl.costPerUnit})`
       : `${nodeVar} = ServiceNode("${nodeVar}", "${safeLabel}", "${opts.kind}", 2, ${tpl.capacityRps}, ${tpl.baseLatencyMs}, ${tpl.costPerUnit})`;
 
-  const edgeDecl = `${edgeVar} = Edge("${opts.attachFromId}", "${nodeVar}", "${tpl.defaultProtocol}", 0.5, "exp_backoff", true)`;
+  return [nextRootLine, nodeDecl, ...edgeDecls].join("\n");
+}
 
-  return `${nextRootLine}\n${nodeDecl}\n${edgeDecl}`;
+/**
+ * Scales every part's base latency by `factor`, so the model's typical response time
+ * matches a live measurement. Returns a mergeStatements() patch of the changed node lines,
+ * or null when nothing would change.
+ */
+export function buildLatencyCalibrationPatch(
+  currentProgram: string,
+  factor: number
+): string | null {
+  if (!Number.isFinite(factor) || factor <= 0) return null;
+  const scale = Math.min(8, Math.max(0.1, factor));
+  const out: string[] = [];
+
+  for (const line of currentProgram.split("\n")) {
+    const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(ServiceNode|DataNode)\s*\((.*)\)\s*$/);
+    if (!m) continue;
+    const args = splitTopLevelArgs(m[3]);
+    // ServiceNode(id, label, kind, replicas, capacity, baseLatencyMs, ...) and DataNode share index 5.
+    if (args.length < 6 || !/^[0-9]+(\.[0-9]+)?$/.test(args[5])) continue;
+    const before = Number(args[5]);
+    const after = Math.max(1, Math.round(before * scale * 10) / 10);
+    if (after === before) continue;
+    args[5] = String(after);
+    out.push(`${m[1]} = ${m[2]}(${args.join(", ")})`);
+  }
+
+  return out.length > 0 ? out.join("\n") : null;
 }
 
 /**

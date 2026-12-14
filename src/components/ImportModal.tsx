@@ -1,8 +1,34 @@
 "use client";
 
-import React, { useState } from "react";
-import { FileCode2, Loader2, X } from "lucide-react";
+import React, { useEffect, useMemo, useState } from "react";
+import { FileCode2, Loader2, Lock, LogOut, Search, X } from "lucide-react";
 import { getAccentTokens, getMoodTokens, type StudioConfig } from "@/lib/studioThemes";
+
+/** Rough peak traffic levels. The repo shows the shape of a system, never how busy it is. */
+const TRAFFIC_LEVELS: Array<{ value: string; label: string; hint: string }> = [
+  { value: "", label: "I don't know", hint: "Fault Line will estimate and label it as an estimate." },
+  { value: "1", label: "Side project", hint: "About 1 request a second at peak." },
+  { value: "20", label: "Small product", hint: "About 20 requests a second at peak." },
+  { value: "200", label: "Growing product", hint: "About 200 requests a second at peak." },
+  { value: "2000", label: "Large product", hint: "About 2,000 requests a second at peak." },
+  { value: "custom", label: "I know the number", hint: "Enter your peak requests per second." },
+];
+
+interface AuthState {
+  /** False when the server has no GitHub OAuth app set up: sign-in is then not offered. */
+  configured: boolean;
+  signedIn: boolean;
+  login: string | null;
+  avatarUrl: string | null;
+  privateAccess: boolean;
+}
+
+interface RepoSummary {
+  fullName: string;
+  private: boolean;
+  description: string | null;
+  language: string | null;
+}
 
 const SAMPLE_REPOS = [
   "https://github.com/compiler-aditya/muster",
@@ -32,12 +58,65 @@ export function ImportModal({
     evidence?: Array<{ nodeLabel: string; sourceFile: string; reason: string }>;
     baselineRps?: number;
     maxSafeRps?: number;
+    trafficSource?: "user" | "estimate";
+    /** The website the repo lists on GitHub, if any. */
+    homepage?: string | null;
+    sourceKind: "github" | "paste";
   }) => void;
   onClose: () => void;
 }) {
   const [repoUrl, setRepoUrl] = useState("https://github.com/thesysdev/openui");
   const [composeText, setComposeText] = useState("");
   const [mode, setMode] = useState<"github" | "paste">("github");
+  const [trafficLevel, setTrafficLevel] = useState("");
+  const [customRps, setCustomRps] = useState("");
+
+  // GitHub sign-in: who is signed in, and their repositories to pick from.
+  const [auth, setAuth] = useState<AuthState | null>(null);
+  const [repos, setRepos] = useState<RepoSummary[] | null>(null);
+  const [repoError, setRepoError] = useState<string | null>(null);
+  const [repoQuery, setRepoQuery] = useState("");
+  const [includePrivate, setIncludePrivate] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const me = (await (await fetch("/api/auth/me")).json()) as AuthState;
+        if (cancelled) return;
+        setAuth(me);
+        if (!me.signedIn) return;
+        const res = await fetch("/api/github/repos");
+        const data = (await res.json()) as { repos?: RepoSummary[]; error?: string };
+        if (cancelled) return;
+        if (!res.ok || !data.repos) {
+          setRepoError(data.error ?? "Could not load your repositories.");
+          if (res.status === 401) setAuth({ ...me, signedIn: false, login: null });
+          return;
+        }
+        setRepos(data.repos);
+        if (data.repos[0]) setRepoUrl(`https://github.com/${data.repos[0].fullName}`);
+      } catch {
+        if (!cancelled) setAuth((prev) => prev ?? { configured: false, signedIn: false, login: null, avatarUrl: null, privateAccess: false });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const visibleRepos = useMemo(() => {
+    const q = repoQuery.trim().toLowerCase();
+    const list = repos ?? [];
+    return q ? list.filter((r) => r.fullName.toLowerCase().includes(q)) : list;
+  }, [repos, repoQuery]);
+
+  const signOut = async () => {
+    await fetch("/api/auth/logout", { method: "POST" }).catch(() => undefined);
+    setAuth((prev) => (prev ? { ...prev, signedIn: false, login: null, avatarUrl: null, privateAccess: false } : prev));
+    setRepos(null);
+    setRepoError(null);
+  };
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -52,16 +131,22 @@ export function ImportModal({
       const res = await fetch("/api/import-repo", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(
-          mode === "github" ? { repoUrl } : { composeText }
-        ),
+        body: JSON.stringify({
+          ...(mode === "github" ? { repoUrl } : { composeText }),
+          realRps:
+            trafficLevel === "custom"
+              ? Number(customRps) || undefined
+              : trafficLevel
+                ? Number(trafficLevel)
+                : undefined,
+        }),
       });
       const data = await res.json();
       if (!res.ok || data.error) {
         setError(data.error ?? "Failed to import repository.");
         return;
       }
-      onImported(data);
+      onImported({ ...data, sourceKind: mode });
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Network error");
@@ -136,6 +221,138 @@ export function ImportModal({
             </button>
           </div>
 
+          {mode === "github" && auth?.configured && !auth.signedIn && (
+            <div className={`rounded-xl border p-3 ${mood.innerSurfaceCls}`}>
+              <div className="text-[12px] font-bold">Pick from your own repositories</div>
+              <p className={`mt-0.5 text-[11px] ${mood.mutedTextCls}`}>
+                Sign in with GitHub to choose a repo from a list instead of pasting an address.
+                Fault Line only reads config files; it never changes a repository.
+              </p>
+              <label className="mt-2 flex items-start gap-2 text-[12px]">
+                <input
+                  type="checkbox"
+                  checked={includePrivate}
+                  onChange={(e) => setIncludePrivate(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>
+                  <span className="font-semibold">Include private repos.</span>{" "}
+                  <span className={mood.mutedTextCls}>
+                    GitHub has no read-only option for private repos, so its consent screen will
+                    say this also allows changes. Leave it off to share public repos only.
+                  </span>
+                </span>
+              </label>
+              <a
+                href={`/api/auth/github/login${includePrivate ? "?private=1" : ""}`}
+                className="mt-2.5 inline-flex items-center gap-2 rounded-xl bg-slate-900 px-3.5 py-2 text-[12px] font-bold text-white shadow-sm transition hover:bg-slate-800"
+              >
+                <GitHubIcon className="h-4 w-4" />
+                Sign in with GitHub
+              </a>
+            </div>
+          )}
+
+          {mode === "github" && auth?.signedIn && (
+            <div className={`rounded-xl border p-3 ${mood.innerSurfaceCls}`}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  {auth.avatarUrl && (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img src={auth.avatarUrl} alt="" className="h-6 w-6 rounded-full" />
+                  )}
+                  <span className="truncate text-[12px] font-bold">Signed in as {auth.login}</span>
+                  <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${mood.subtleBorderCls} ${mood.mutedTextCls}`}>
+                    {auth.privateAccess ? "private repos included" : "public repos only"}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1">
+                  {!auth.privateAccess && (
+                    <a
+                      href="/api/auth/github/login?private=1"
+                      style={{ color: accent.hex }}
+                      className="rounded-lg px-2 py-1 text-[11px] font-bold underline-offset-2 hover:underline"
+                    >
+                      Add private repos
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void signOut()}
+                    className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition ${mood.pillHoverCls}`}
+                  >
+                    <LogOut className="h-3.5 w-3.5" />
+                    Sign out
+                  </button>
+                </div>
+              </div>
+
+              {repoError && (
+                <p className="mt-2 text-[12px] font-semibold text-red-500">{repoError}</p>
+              )}
+              {!repos && !repoError && (
+                <p className={`mt-2 flex items-center gap-2 text-[12px] ${mood.mutedTextCls}`}>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading your repositories
+                </p>
+              )}
+              {repos && (
+                <>
+                  <div className={`mt-2.5 flex items-center gap-2 rounded-lg border px-2.5 py-1.5 ${mood.subtleBorderCls}`}>
+                    <Search className={`h-3.5 w-3.5 shrink-0 ${mood.mutedTextCls}`} />
+                    <input
+                      type="text"
+                      value={repoQuery}
+                      onChange={(e) => setRepoQuery(e.target.value)}
+                      placeholder={`Search ${repos.length} repositories`}
+                      aria-label="Search your repositories"
+                      className="w-full bg-transparent text-[12px] outline-none"
+                    />
+                  </div>
+                  <div className="mt-1.5 flex max-h-[168px] flex-col gap-0.5 overflow-y-auto">
+                    {visibleRepos.length === 0 && (
+                      <p className={`px-1 py-2 text-[12px] ${mood.mutedTextCls}`}>
+                        No repository matches that search.
+                      </p>
+                    )}
+                    {visibleRepos.map((r) => {
+                      const selected = repoUrl === `https://github.com/${r.fullName}`;
+                      return (
+                        <button
+                          key={r.fullName}
+                          type="button"
+                          aria-pressed={selected}
+                          onClick={() => setRepoUrl(`https://github.com/${r.fullName}`)}
+                          style={
+                            selected
+                              ? { borderColor: accent.hex, backgroundColor: accent.glowRgba }
+                              : undefined
+                          }
+                          className={`flex items-center justify-between gap-2 rounded-lg border border-transparent px-2.5 py-1.5 text-left transition ${
+                            selected ? "" : mood.pillHoverCls
+                          }`}
+                        >
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            {r.private && (
+                              <Lock className={`h-3 w-3 shrink-0 ${mood.mutedTextCls}`} aria-label="Private" />
+                            )}
+                            <span className="truncate font-mono text-[12px] font-semibold">
+                              {r.fullName}
+                            </span>
+                          </span>
+                          {r.language && (
+                            <span className={`shrink-0 text-[10px] ${mood.mutedTextCls}`}>
+                              {r.language}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
           {mode === "github" ? (
             <div className="space-y-2.5">
               <input
@@ -171,6 +388,48 @@ export function ImportModal({
             />
           )}
 
+          <div className={`rounded-xl border p-3 ${mood.innerSurfaceCls}`}>
+            <label
+              htmlFor="import-traffic-level"
+              className="block text-[12px] font-bold"
+            >
+              How busy is it today?
+            </label>
+            <p className={`mt-0.5 text-[11px] ${mood.mutedTextCls}`}>
+              A repo shows how the system is built, not how much traffic it gets. Your answer sets
+              the starting load and the size of every stress test.
+            </p>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <select
+                id="import-traffic-level"
+                value={trafficLevel}
+                onChange={(e) => setTrafficLevel(e.target.value)}
+                className={`rounded-lg border px-2.5 py-1.5 text-[12px] font-semibold outline-none ${mood.innerSurfaceCls}`}
+              >
+                {TRAFFIC_LEVELS.map((t) => (
+                  <option key={t.value} value={t.value}>
+                    {t.label}
+                  </option>
+                ))}
+              </select>
+              {trafficLevel === "custom" && (
+                <input
+                  type="number"
+                  min={1}
+                  inputMode="numeric"
+                  value={customRps}
+                  onChange={(e) => setCustomRps(e.target.value)}
+                  placeholder="e.g. 35"
+                  aria-label="Peak requests per second"
+                  className={`w-28 rounded-lg border px-2.5 py-1.5 font-mono text-[12px] outline-none ${mood.innerSurfaceCls}`}
+                />
+              )}
+              <span className={`text-[11px] ${mood.mutedTextCls}`}>
+                {TRAFFIC_LEVELS.find((t) => t.value === trafficLevel)?.hint}
+              </span>
+            </div>
+          </div>
+
           {error && (
             <div className="rounded-xl border border-red-500/40 bg-red-500/12 px-3.5 py-2.5 text-[12px] font-semibold text-red-500">
               {error}
@@ -192,7 +451,7 @@ export function ImportModal({
               className="inline-flex items-center gap-2 rounded-xl px-4 py-2 text-[13px] font-bold text-white shadow-sm transition hover:opacity-95 disabled:opacity-50"
             >
               {loading && <Loader2 className="h-4 w-4 animate-spin" />}
-              Compile & Stress-Test Stack
+              Import and keep
             </button>
           </div>
         </form>

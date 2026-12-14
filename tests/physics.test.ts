@@ -70,4 +70,32 @@ describe("Deterministic Physics Engine", () => {
     expect(report.stages.length).toBe(5);
     expect(["A+", "A", "B", "C", "D", "F"]).toContain(report.grade);
   });
+
+  it("sizes every Gauntlet stage from today's traffic, never from fixed giant loads", () => {
+    const report = runChaosGauntlet(sampleGraph, 40);
+    expect(report.baseline.rps).toBe(40);
+    expect(report.stages[0].injectedRps).toBe(400);
+    for (const stage of report.stages.slice(1)) {
+      expect(stage.injectedRps).toBe(40);
+    }
+  });
+
+  it("skips stages for parts the system does not have and does not score them", () => {
+    const tiny = {
+      title: "Tiny",
+      subtitle: "",
+      nodes: [
+        { id: "web", label: "Web", kind: "api" as const, category: "service" as const, replicas: 1, capacityRps: 500, baseLatencyMs: 20, costPerUnit: 20, hitRate: 0 },
+        { id: "files", label: "Files", kind: "s3" as const, category: "data" as const, replicas: 1, capacityRps: 5000, baseLatencyMs: 30, costPerUnit: 5, hitRate: 0 },
+      ],
+      edges: [
+        { from: "web", to: "files", protocol: "http" as const, trafficPct: 0.2, retryPolicy: "none" as const, circuitBreaker: false },
+      ],
+    };
+    const report = runChaosGauntlet(tiny, 5);
+    const skipped = report.stages.filter((s) => s.outcome === "SKIP").map((s) => s.id);
+    expect(skipped).toEqual(["cache-flush", "az-blackout", "brownout"]);
+    expect(report.scoredStages).toBe(2);
+    expect(report.baseline.status).toBe("healthy");
+  });
 });

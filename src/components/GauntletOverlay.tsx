@@ -3,16 +3,20 @@
 import React, { useEffect, useState } from "react";
 import { Image as ImageIcon, Trophy, X, Zap } from "lucide-react";
 import type { GauntletReport } from "@/engine/types";
+import type { LiveCheckResult } from "@/lib/liveCheck";
 import { getAccentTokens, getMoodTokens, type StudioConfig } from "@/lib/studioThemes";
 
 export function GauntletOverlay({
   report,
+  live,
   studio,
   onClose,
   onOpenScorecard,
   onAutoHarden,
 }: {
   report: GauntletReport;
+  /** Latest measurement of the deployed site, shown beside the modelled baseline. */
+  live?: LiveCheckResult | null;
   studio: StudioConfig;
   onClose: () => void;
   onOpenScorecard: () => void;
@@ -62,7 +66,7 @@ export function GauntletOverlay({
             </div>
             <div>
               <div className="text-[11px] font-bold tracking-wider uppercase" style={{ color: accent.hex }}>
-                5-Stage Chaos Stress Test
+                What-if stress test
               </div>
               <h3 className="text-[17px] font-bold tracking-tight">{report.title}</h3>
             </div>
@@ -78,10 +82,49 @@ export function GauntletOverlay({
         </div>
 
         <div className="max-h-[78vh] space-y-2.5 overflow-y-auto p-5">
+          <div className={`rounded-xl border p-3.5 ${mood.innerSurfaceCls}`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-[13px] font-bold">
+                Today, at {report.baseline.rps.toLocaleString()} request
+                {report.baseline.rps === 1 ? "" : "s"} a second
+              </div>
+              <span
+                className={`rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-bold ${
+                  report.baseline.status === "healthy"
+                    ? mood.isDark
+                      ? "border-emerald-500/40 bg-emerald-500/18 text-emerald-300"
+                      : "border-emerald-200 bg-emerald-50 text-emerald-700"
+                    : mood.isDark
+                      ? "border-amber-500/40 bg-amber-500/18 text-amber-300"
+                      : "border-amber-200 bg-amber-50 text-amber-800"
+                }`}
+              >
+                {report.baseline.status === "healthy" ? "HEALTHY" : "UNDER STRAIN"} ·{" "}
+                {report.baseline.p99Ms.toLocaleString()}ms · {report.baseline.errorRatePct}% err
+              </span>
+            </div>
+            {live?.medianMs != null && (
+              <p className="mt-1.5 text-[12px] leading-relaxed font-semibold">
+                Measured on your live site: {live.medianMs.toLocaleString()} ms typical
+                {live.ok ? "" : ", but it answered with errors"}
+                {live.calibrated ? ". The model is matched to this." : "."}
+              </p>
+            )}
+            <p className={`mt-1.5 text-[12px] leading-relaxed ${mood.mutedTextCls}`}>
+              The tests below do not touch or measure your live system. Each one asks what this
+              design would do on a bad day, sized from today&apos;s traffic. A low grade means
+              &quot;would not survive that day&quot;, not &quot;broken now&quot;.
+            </p>
+          </div>
+
           {report.stages.map((st, idx) => {
             const visible = idx < revealedCount;
             const badgeCls =
-              st.outcome === "PASS"
+              st.outcome === "SKIP"
+                ? mood.isDark
+                  ? "bg-white/8 text-slate-300 border-white/15"
+                  : "bg-slate-50 text-slate-600 border-slate-200"
+                : st.outcome === "PASS"
                 ? mood.isDark
                   ? "bg-emerald-500/18 text-emerald-300 border-emerald-500/40"
                   : "bg-emerald-50 text-emerald-700 border-emerald-200"
@@ -106,12 +149,18 @@ export function GauntletOverlay({
                       {idx + 1}. {st.name}
                     </div>
                     <div className={`mt-0.5 font-mono text-[11px] ${mood.mutedTextCls}`}>
-                      {st.injectedRps.toLocaleString()} RPS · {st.faultSummary}
+                      {st.outcome === "SKIP"
+                        ? "Not applicable"
+                        : `${st.injectedRps.toLocaleString()} req/s${
+                            st.loadMultiple === 1 ? " (today's traffic)" : ""
+                          } · ${st.faultSummary}`}
                     </div>
                   </div>
                   {visible ? (
                     <span className={`rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-bold ${badgeCls}`}>
-                      {st.outcome} · {Math.round(st.p99Ms)}ms · {st.errorRatePct}% err
+                      {st.outcome === "SKIP"
+                        ? "SKIPPED"
+                        : `${st.outcome} · ${Math.round(st.p99Ms).toLocaleString()}ms · ${st.errorRatePct}% err`}
                     </span>
                   ) : (
                     <span className={`font-mono text-[11px] ${mood.mutedTextCls}`}>
@@ -119,9 +168,20 @@ export function GauntletOverlay({
                     </span>
                   )}
                 </div>
+                <p className={`mt-1.5 text-[12px] leading-relaxed ${mood.mutedTextCls}`}>
+                  {st.description}
+                </p>
                 {visible && (
-                  <p className={`mt-1.5 text-[12px] leading-relaxed ${mood.mutedTextCls}`}>
+                  <p className="mt-1 text-[12px] leading-relaxed font-semibold">
                     {st.diagnosis}
+                  </p>
+                )}
+                {visible && st.fix && (
+                  <p className={`mt-1 text-[12px] leading-relaxed ${mood.mutedTextCls}`}>
+                    <span className="font-bold" style={{ color: accent.hex }}>
+                      Fix:
+                    </span>{" "}
+                    {st.fix}
                   </p>
                 )}
               </div>
@@ -138,9 +198,13 @@ export function GauntletOverlay({
                 </div>
                 <div>
                   <div className="text-[14px] font-extrabold">
-                    Resilience Score: {report.score}/100
+                    Resilience score: {report.score}/100
+                    {report.baseline.status === "healthy" ? " · healthy today" : ""}
                   </div>
-                  <div className={`mt-0.5 text-[12px] ${mood.mutedTextCls}`}>
+                  <div className="mt-1 text-[13px] leading-snug font-semibold">
+                    {report.verdict}
+                  </div>
+                  <div className={`mt-1 text-[12px] ${mood.mutedTextCls}`}>
                     {report.summary}
                   </div>
                 </div>
@@ -157,7 +221,7 @@ export function GauntletOverlay({
                     className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-[12px] font-bold text-white shadow-sm transition hover:bg-emerald-500"
                   >
                     <Zap className="h-3.5 w-3.5" />
-                    Auto-Harden & Re-Test
+                    Apply fixes and re-test
                   </button>
                 )}
                 <button
@@ -170,7 +234,7 @@ export function GauntletOverlay({
                   className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-[12px] font-bold text-white shadow-sm transition hover:opacity-95"
                 >
                   <ImageIcon className="h-3.5 w-3.5" />
-                  1200×630 Share Scorecard
+                  Share scorecard
                 </button>
               </div>
             </div>

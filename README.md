@@ -17,7 +17,12 @@ Asking a chatbot *"How do I scale my backend?"* gives you 800 words of static te
 - **Deterministic Queuing Physics (0 LLM Calls on Click):** Trigger **`Spike Load`**, adjust the `$rps` slider or scale controls inside the **`Traffic`** popover, or trip switches inside **`Chaos`**. Every metric recalculates at 0ms using M/M/c queuing theory, cache absorption, retry amplification, and circuit-breaker fast-fail math.
 - **Zero-Drop Live Patching (`mergeStatements` + `+ Add` Builder + `OpenUI Live Workbench`):** Click **`Auto-Fix`** on a melting bottleneck, add Redis/Kafka/Read Replicas via the **`+ Add`** no-code builder, ask AI in natural language, or open the **`</> OpenUI`** Workbench to inspect `mergeStatements()` diffs and live-edit OpenUI Lang 1.0 source directly. Every patch reports an instant **`Patch Impact`** P99/Error delta pill.
 - **GitHub & Stack Ingestion:** Click the top-bar **GitHub** logo to paste any public GitHub URL (e.g., `https://github.com/thesysdev/openui`) or `docker-compose.yml` / `package.json` manifest and stress-test your real stack.
-- **5-Stage Automated Chaos Gauntlet (`A+` to `F` Grade) + Exports & `@openuidev/channels`:** Run *10× HN Spike → Cache Flush → Primary Blackout → 1.8s Brownout → Retry Storm*, export a **1200×630 PNG Scorecard**, deterministic **`terraform.tf`**, **`docker-compose.yml`**, **`ADR.md`**, stateless `#arch=` share URL, and native **Slack Block Kit** & **Discord Components V2** incident payloads via `@openuidev/channels`.
+- **Your systems stay put:** Every imported repo, pasted config and AI-designed system is saved in the browser (with every patch, dial position and fault switch) and listed under **Your systems** until you delete it. A refresh reopens whatever was on screen.
+- **Sized to your real traffic:** A repo shows how a system is built, not how busy it is, so the import dialog asks "How busy is it today?". That number sets the starting load and every stress test; if you skip it, the load is labelled as an estimate.
+- **Live check (measured, not modelled):** The **Live** button in the dock opens your deployed site six times, one after another, and times each visit: typical, fastest and slowest response, status code, host and edge-cache header. It sets the measurement beside the model's prediction and can match the model to it with one OpenUI `mergeStatements()` patch. Private and local addresses are refused.
+- **Sign in with GitHub (optional):** With a GitHub OAuth app configured, the import dialog lets you sign in and pick from your own repositories, including private ones if you opt in. The token stays in an encrypted, httpOnly cookie and is only used to read config files; signing out cancels it on GitHub.
+- **Add parts where they work:** **`+ Add`** asks what to add and where. A cache, CDN or queue is spliced *in front of* the part you pick (its callers are re-routed), a database replica takes the read share, and each choice explains its effect in one sentence.
+- **5-Stage What-If Stress Test (`A+` to `F` Grade) + Exports & `@openuidev/channels`:** Starting from today's traffic, run *10× traffic jump → cold cache → main database down → slow outside service → a service dropping calls*. Stages that do not apply (no cache, no database) are skipped, each failure names its fix, and "Apply fixes and re-test" re-runs it. Then export a **1200×630 PNG Scorecard**, deterministic **`terraform.tf`**, **`docker-compose.yml`**, **`ADR.md`**, stateless `#arch=` share URL, and native **Slack Block Kit** & **Discord Components V2** incident payloads via `@openuidev/channels`.
 
 ---
 
@@ -45,6 +50,16 @@ npm run dev
 ```
 
 Open [http://localhost:3000](http://localhost:3000).
+
+## GitHub sign-in setup (optional)
+
+Without this, Fault Line still imports any public repo by address.
+
+1. Go to **GitHub → Settings → Developer settings → OAuth Apps → New OAuth App**.
+2. Set **Homepage URL** to your site (locally `http://localhost:3000`) and **Authorization callback URL** to `<your site>/api/auth/github/callback`.
+3. Copy the client ID, generate a client secret, and put both in `.env.local` as `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`. Restart the server.
+
+GitHub offers no read-only permission for private repositories in an OAuth app, so private access is a separate opt-in at sign-in and GitHub's consent screen will mention write access. Fault Line never writes to a repository.
 
 ## Verification
 

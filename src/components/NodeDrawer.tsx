@@ -93,6 +93,9 @@ function humanRoleName(kind: NodeKind): string {
 
 function formatRps(rps: number): string {
   if (rps >= 1000) return `${(rps / 1000).toFixed(rps >= 10000 ? 0 : 1)}k/s`;
+  // Small systems carry less than one request a second on some links: show it, not "0/s".
+  if (rps > 0 && rps < 0.05) return "<0.1/s";
+  if (rps > 0 && rps < 10) return `${Math.round(rps * 10) / 10}/s`;
   return `${Math.round(rps)}/s`;
 }
 

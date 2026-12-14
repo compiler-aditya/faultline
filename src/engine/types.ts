@@ -115,20 +115,39 @@ export type GradeLetter = "A+" | "A" | "B" | "C" | "D" | "F";
 export interface GauntletStageResult {
   id: string;
   name: string;
+  /** Plain-language "what if" this stage asks. */
   description: string;
   injectedRps: number;
+  /** How many times today's traffic this stage applies (1 = today's traffic). */
+  loadMultiple: number;
   faultSummary: string;
   p99Ms: number;
   errorRatePct: number;
   bottleneckNodeId: string | null;
-  outcome: "PASS" | "WARN" | "FAIL";
+  /** SKIP: the system has no part this stage could break, so it is not scored. */
+  outcome: "PASS" | "WARN" | "FAIL" | "SKIP";
   diagnosis: string;
+  /** What to change so this stage passes; null when it already passes or was skipped. */
+  fix: string | null;
+}
+
+/** How the system behaves at today's traffic with nothing broken. */
+export interface GauntletBaseline {
+  rps: number;
+  p99Ms: number;
+  errorRatePct: number;
+  status: HealthStatus;
 }
 
 export interface GauntletReport {
   title: string;
   grade: GradeLetter;
   score: number; // 0..100
+  /** One plain sentence saying where the risk is. */
+  verdict: string;
+  baseline: GauntletBaseline;
+  /** Stages that applied to this system and were scored. */
+  scoredStages: number;
   maxSafeRps: number;
   worstP99Ms: number;
   worstErrorRatePct: number;
